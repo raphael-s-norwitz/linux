@@ -292,6 +292,52 @@ vfmig_iova_insert_locked(struct vfmig_iova_domain *dom,
 }
 
 /*
+ * dom->lock held. Drops @p from the registry without tearing it down;
+ * the caller still owns the entry (see vfmig_iova_destroy_page_locked).
+ */
+static void
+vfmig_iova_remove_locked(struct vfmig_iova_domain *dom,
+			 struct vfmig_iova_page *p)
+{
+	list_del(&p->node);
+	dom->n_pages--;
+}
+
+/*
+ * dom->lock held. Returns the lowest-IOVA entry that ends above @start
+ * (i.e. the entry covering @start, else the first one after it), or NULL.
+ */
+static struct vfmig_iova_page *
+vfmig_iova_first_from_locked(struct vfmig_iova_domain *dom, u64 start)
+{
+	struct vfmig_iova_page *p;
+
+	list_for_each_entry(p, &dom->pages, node) {
+		if (p->iova + p->len > start)
+			return p;
+	}
+	return NULL;
+}
+
+/* dom->lock held. Returns the entry following @p in IOVA order, or NULL. */
+static struct vfmig_iova_page *
+vfmig_iova_next_locked(struct vfmig_iova_domain *dom,
+		       struct vfmig_iova_page *p)
+{
+	if (list_is_last(&p->node, &dom->pages))
+		return NULL;
+	return list_next_entry(p, node);
+}
+
+/*
+ * dom->lock held. Iterate, in ascending IOVA order, over every entry that
+ * ends above @start. The body must not remove entries from the registry.
+ */
+#define vfmig_iova_for_each_from_locked(dom, p, start)			\
+	for ((p) = vfmig_iova_first_from_locked(dom, start); (p);	\
+	     (p) = vfmig_iova_next_locked(dom, p))
+
+/*
  * dom->lock held. Allocate a backing page or higher-order compound,
  * link it at @iova for @len bytes into the arena, and append the
  * registry entry. Does NOT advance the cursor; callers do that
@@ -458,8 +504,9 @@ vfmig_iova_install_external_phys_locked(struct vfmig_iova_domain *dom,
 
 /*
  * dom->lock held. Tear down a single registry entry: dma_iova_unlink,
- * release backing pages, free the bookkeeping struct. List unlink is
- * the caller's responsibility (so we can be called from list iteration).
+ * release backing pages, free the bookkeeping struct. Removing the entry
+ * from the registry (vfmig_iova_remove_locked) is the caller's
+ * responsibility.
  *
  * @unmap governs the arena side only: pass false when the VF's managed
  * DMA domain has already been torn down (device removal reclaimed the
@@ -893,7 +940,7 @@ unsigned int vfmig_iova_nr_pages(struct vfmig_iova_domain *dom)
 void vfmig_iova_domain_destroy(struct vfmig_iova_domain *dom)
 {
 	struct vfmig_iova_kobj *k, *ktmp;
-	struct vfmig_iova_page *p, *tmp;
+	struct vfmig_iova_page *p;
 	struct pci_dev *vf_pdev;
 	bool arena_live;
 
@@ -925,11 +972,10 @@ void vfmig_iova_domain_destroy(struct vfmig_iova_domain *dom)
 			 dom->vf_id);
 
 	mutex_lock(&dom->lock);
-	list_for_each_entry_safe(p, tmp, &dom->pages, node) {
-		list_del(&p->node);
+	while ((p = vfmig_iova_first_from_locked(dom, 0))) {
+		vfmig_iova_remove_locked(dom, p);
 		vfmig_iova_destroy_page_locked(dom, p, arena_live);
 	}
-	dom->n_pages = 0;
 	list_for_each_entry_safe(k, ktmp, &dom->kobjs, node) {
 		list_del(&k->node);
 		kfree(k);
@@ -1097,8 +1143,7 @@ void vfmig_iova_free_slot(struct vfmig_iova_domain *dom,
 			 dom->vf_id, (u64)iova, slot, p->len, aligned);
 		/* still proceed: the entry is what it is */
 	}
-	list_del(&p->node);
-	dom->n_pages--;
+	vfmig_iova_remove_locked(dom, p);
 	vfmig_iova_destroy_page_locked(dom, p, true);
 
 out_unlock:
@@ -1136,7 +1181,7 @@ int vfmig_iova_find_key(struct vfmig_iova_domain *dom,
 		return -EINVAL;
 
 	mutex_lock(&dom->lock);
-	list_for_each_entry(p, &dom->pages, node) {
+	vfmig_iova_for_each_from_locked(dom, p, 0) {
 		if (p->slot != slot || p->external || p->claimed ||
 		    (p->instance_key & mask) != match)
 			continue;
@@ -1153,7 +1198,7 @@ int vfmig_iova_claim_range(struct vfmig_iova_domain *dom,
 			   enum vfmig_iova_slot slot, dma_addr_t iova,
 			   unsigned int n, size_t len, void **vaddrs)
 {
-	struct vfmig_iova_page *first, *p;
+	struct vfmig_iova_page *p;
 	size_t aligned;
 	unsigned int i;
 	u64 want;
@@ -1165,12 +1210,10 @@ int vfmig_iova_claim_range(struct vfmig_iova_domain *dom,
 	aligned = ALIGN(len, VFMIG_IOVA_GRANULE);
 
 	mutex_lock(&dom->lock);
-	first = vfmig_iova_find_locked(dom, (u64)iova);
-	p = first;
 	want = (u64)iova;
 	for (i = 0; i < n; i++) {
-		if (!p || list_entry_is_head(p, &dom->pages, node) ||
-		    p->iova != want || p->len != aligned ||
+		p = vfmig_iova_find_locked(dom, want);
+		if (!p || p->len != aligned ||
 		    p->slot != slot || p->external) {
 			err = -ENOENT;
 			goto out_unlock;
@@ -1181,13 +1224,13 @@ int vfmig_iova_claim_range(struct vfmig_iova_domain *dom,
 		}
 		vaddrs[i] = p->vaddr;
 		want += aligned;
-		p = list_next_entry(p, node);
 	}
 
-	p = first;
+	want = (u64)iova;
 	for (i = 0; i < n; i++) {
+		p = vfmig_iova_find_locked(dom, want);
 		p->claimed = true;
-		p = list_next_entry(p, node);
+		want += aligned;
 	}
 
 out_unlock:
@@ -1292,8 +1335,7 @@ int vfmig_iova_user_page_unmap_phys(struct vfmig_iova_domain *dom,
 				     "vfmig_iova: vf %u USER_PAGE unmap size mismatch at IOVA 0x%llx: have %zu, asked %zu\n",
 				     dom->vf_id, (u64)iova, p->len, aligned);
 
-	list_del(&p->node);
-	dom->n_pages--;
+	vfmig_iova_remove_locked(dom, p);
 	vfmig_iova_destroy_page_locked(dom, p, true);
 	err = 0;
 
@@ -1596,18 +1638,14 @@ int vfmig_iova_retag_external_range(struct vfmig_iova_domain *dom,
 	mutex_lock(&dom->lock);
 
 	/*
-	 * dom->pages is sorted by IOVA, so a single forward walk covers
-	 * every entry overlapping [base, limit). A multi-page user object
-	 * (umem spanning >1 page) yields multiple entries in the range,
-	 * one per source-side sg, all retagged with the same key.
+	 * The registry iterates in IOVA order, so a single forward walk from
+	 * @base covers every entry overlapping [base, limit). A multi-page
+	 * user object (umem spanning >1 page) yields multiple entries in
+	 * the range, one per source-side sg, all retagged with the same key.
 	 */
-	list_for_each_entry(p, &dom->pages, node) {
-		u64 p_end = p->iova + p->len;
-
+	vfmig_iova_for_each_from_locked(dom, p, base) {
 		if (p->iova >= limit)
 			break;		/* sorted: past the range */
-		if (p_end <= base)
-			continue;	/* before the range */
 		if (!p->external)
 			continue;	/* kernel slot; skip silently */
 
@@ -1648,13 +1686,9 @@ int vfmig_iova_retag_external_range(struct vfmig_iova_domain *dom,
 		 * @new_instance_key -- back to the auto-numbered sentinel,
 		 * removing each from the secondary index as we go.
 		 */
-		list_for_each_entry(p, &dom->pages, node) {
-			u64 p_end = p->iova + p->len;
-
+		vfmig_iova_for_each_from_locked(dom, p, base) {
 			if (p->iova >= limit)
 				break;
-			if (p_end <= base)
-				continue;
 			if (!p->external)
 				continue;
 			if (p->instance_key != new_instance_key)
@@ -1917,7 +1951,7 @@ int vfmig_iova_for_each(struct vfmig_iova_domain *dom,
 		return -EINVAL;
 
 	mutex_lock(&dom->lock);
-	list_for_each_entry(p, &dom->pages, node) {
+	vfmig_iova_for_each_from_locked(dom, p, 0) {
 		/*
 		 * External (USER_PAGE, caller-owned) entries have no
 		 * kernel-virtual @vaddr for the callback to read; SAVE's
@@ -1947,7 +1981,7 @@ int vfmig_iova_for_each_external(struct vfmig_iova_domain *dom,
 		return -EINVAL;
 
 	mutex_lock(&dom->lock);
-	list_for_each_entry(p, &dom->pages, node) {
+	vfmig_iova_for_each_from_locked(dom, p, 0) {
 		if (!p->external)
 			continue;
 		ret = cb(VFMIG_HUOBJ_KIND(p->instance_key),
