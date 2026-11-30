@@ -644,8 +644,7 @@ struct mlx5_ib_vfmig_dyn_uar_record {
  * from its live context in firmware. Everything the QP has sent has been
  * acknowledged -- a READ once its responses have arrived, since they carry
  * the PSNs the request reserved -- when last_acked_psn == next_send_psn - 1,
- * modulo 2^24. Unlike the SQ WQEBB counters, which advance as soon as a WQE
- * is transmitted.
+ * modulo 2^24, unless a send is held by RNR NAKs (see RESP_SQ_STATE).
  */
 struct mlx5_ib_vfmig_qp_sq_psn {
 	__u32	next_send_psn;
@@ -657,8 +656,12 @@ struct mlx5_ib_vfmig_qp_sq_psn {
  * requester state, from the same firmware QUERY_QP as RESP_SQ_PSN, so
  * asking for both costs one command. An RNR NAK rewinds next_send_psn to
  * the NAKed PSN while the requester waits for the RNR timer, so the PSNs
- * alone cannot tell such a send from an idle QP; these fields are
- * reported raw for that. @reserved is zero.
+ * alone cannot tell such a send from an idle QP. On ConnectX-7 such a
+ * send leaves hw_sq_wqebb_counter behind sw_sq_wqebb_counter until it
+ * completes, so a QP whose PSNs show nothing outstanding but whose two
+ * counters differ still has a send in flight. The counters wrap at 2^16;
+ * compare them only for equality. The retry counts do not move with
+ * rnr_retry 7 (retry for ever). @reserved is zero.
  */
 struct mlx5_ib_vfmig_qp_sq_state {
 	__u32	ssn;
