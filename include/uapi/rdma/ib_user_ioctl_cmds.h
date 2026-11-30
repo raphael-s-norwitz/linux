@@ -108,6 +108,7 @@ enum uverbs_methods_restore {
 	UVERBS_METHOD_RESTORE_QP,
 	UVERBS_METHOD_CHECKPOINT_QUERY_EVENTS,
 	UVERBS_METHOD_CHECKPOINT_QUERY_DEFAULT_ASYNC,
+	UVERBS_METHOD_CHECKPOINT_PEEK_EVENTS,
 };
 
 enum uverbs_attrs_restore_pd {
@@ -410,6 +411,22 @@ enum uverbs_attrs_checkpoint_query_events {
 enum uverbs_attrs_checkpoint_query_default_async {
 	/* __u32; 0 when the context has no default async event file */
 	UVERBS_ATTR_CHECKPOINT_QUERY_DEFAULT_ASYNC_ID,
+};
+
+/*
+ * The events queued unread on an async event file, oldest first, without
+ * dequeuing them. A completion channel is refused.
+ */
+enum uverbs_attrs_checkpoint_peek_events {
+	/* FD reference into UVERBS_OBJECT_ASYNC_EVENT */
+	UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_FD,
+	/*
+	 * Optional array of struct ib_uverbs_queued_event, filled with as
+	 * many events as fit.
+	 */
+	UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_LIST,
+	/* __u32, the number of events queued, which may exceed what fit */
+	UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_TOTAL,
 };
 
 enum uverbs_attrs_invoke_write_cmd_attr_ids {

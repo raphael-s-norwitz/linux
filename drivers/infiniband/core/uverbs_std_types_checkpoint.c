@@ -114,10 +114,86 @@ DECLARE_UVERBS_NAMED_METHOD(
 	UVERBS_ATTR_PTR_OUT(UVERBS_ATTR_CHECKPOINT_QUERY_DEFAULT_ASYNC_ID,
 			    UVERBS_ATTR_TYPE(u32), UA_MANDATORY));
 
+static void peek_event(struct ib_uverbs_event *event,
+		       struct ib_uverbs_queued_event *out)
+{
+	struct ib_uevent_object *uevent;
+
+	out->element = event->desc.async.element;
+	out->event_type = event->desc.async.event_type;
+	/* Only an object's events count, in its uevent's events_reported. */
+	if (!event->counter)
+		return;
+	uevent = container_of(event->counter, struct ib_uevent_object,
+			      events_reported);
+	out->obj_type = uobj_get_object_id(&uevent->uobject);
+	out->obj_handle = uevent->uobject.id;
+}
+
+static int UVERBS_HANDLER(UVERBS_METHOD_CHECKPOINT_PEEK_EVENTS)(
+	struct uverbs_attr_bundle *attrs)
+{
+	struct ib_uverbs_async_event_file *async_file;
+	struct ib_uverbs_queued_event *buf = NULL;
+	struct ib_uverbs_event *event;
+	u32 max = 0, n = 0, total = 0;
+	ssize_t len;
+	int ret = 0;
+
+	async_file = container_of(
+		uverbs_attr_get_uobject(attrs,
+					UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_FD),
+		struct ib_uverbs_async_event_file, uobj);
+
+	if (uverbs_attr_is_valid(attrs, UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_LIST)) {
+		len = uverbs_attr_get_len(attrs,
+					  UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_LIST);
+		if (len % sizeof(*buf))
+			return -EINVAL;
+		max = len / sizeof(*buf);
+		buf = kcalloc(max, sizeof(*buf), GFP_KERNEL);
+		if (!buf)
+			return -ENOMEM;
+	}
+
+	spin_lock_irq(&async_file->ev_queue.lock);
+	list_for_each_entry(event, &async_file->ev_queue.event_list, list) {
+		if (n < max)
+			peek_event(event, &buf[n++]);
+		total++;
+	}
+	spin_unlock_irq(&async_file->ev_queue.lock);
+
+	if (n)
+		ret = uverbs_copy_to(attrs,
+				     UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_LIST,
+				     buf, n * sizeof(*buf));
+	if (!ret)
+		ret = uverbs_copy_to(attrs,
+				     UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_TOTAL,
+				     &total, sizeof(total));
+	kfree(buf);
+	return ret;
+}
+
+DECLARE_UVERBS_NAMED_METHOD(
+	UVERBS_METHOD_CHECKPOINT_PEEK_EVENTS,
+	UVERBS_ATTR_FD(UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_FD,
+		       UVERBS_OBJECT_ASYNC_EVENT,
+		       UVERBS_ACCESS_READ,
+		       UA_MANDATORY),
+	UVERBS_ATTR_PTR_OUT(UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_LIST,
+			    UVERBS_ATTR_MIN_SIZE(sizeof(struct ib_uverbs_queued_event)),
+			    UA_OPTIONAL),
+	UVERBS_ATTR_PTR_OUT(UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_TOTAL,
+			    UVERBS_ATTR_TYPE(u32),
+			    UA_MANDATORY));
+
 DECLARE_UVERBS_GLOBAL_METHODS(
 	UVERBS_OBJECT_RESTORE,
 	&UVERBS_METHOD(UVERBS_METHOD_CHECKPOINT_QUERY_EVENTS),
-	&UVERBS_METHOD(UVERBS_METHOD_CHECKPOINT_QUERY_DEFAULT_ASYNC));
+	&UVERBS_METHOD(UVERBS_METHOD_CHECKPOINT_QUERY_DEFAULT_ASYNC),
+	&UVERBS_METHOD(UVERBS_METHOD_CHECKPOINT_PEEK_EVENTS));
 
 const struct uapi_definition uverbs_def_obj_checkpoint[] = {
 	UAPI_DEF_CHAIN_OBJ_TREE_NAMED(UVERBS_OBJECT_RESTORE),

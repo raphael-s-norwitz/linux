@@ -316,6 +316,22 @@ struct ib_uverbs_uobj_events {
 	__u32 comp_events_queued;	/* CQ only */
 };
 
+/*
+ * One event queued on an async event file, as
+ * UVERBS_METHOD_CHECKPOINT_PEEK_EVENTS returns it and
+ * UVERBS_METHOD_RESTORE_EVENTS takes it. @element and @event_type are what
+ * read() returns. @obj_type and @obj_handle name the object the event is
+ * for, by its UVERBS_OBJECT_* type and its handle in the context, or are 0
+ * for a device or port event. @reserved is 0.
+ */
+struct ib_uverbs_queued_event {
+	__aligned_u64 element;
+	__u32 event_type;
+	__u32 obj_type;
+	__u32 obj_handle;
+	__u32 reserved;
+};
+
 enum ib_uverbs_comp_cntr_entry {
 	IB_UVERBS_COMP_CNTR_ENTRY_COMP,
 	IB_UVERBS_COMP_CNTR_ENTRY_ERR,
