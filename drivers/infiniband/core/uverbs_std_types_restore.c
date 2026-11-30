@@ -744,11 +744,165 @@ DECLARE_UVERBS_NAMED_METHOD(
 			   UVERBS_ATTR_TYPE(__u32), UA_OPTIONAL),
 	UVERBS_ATTR_UHW());
 
+/*
+ * The object @in names, read-locked, if it is a CQ or QP whose events go to
+ * @async_file; NULL for a device or port event.
+ */
+static struct ib_uevent_object *
+restore_event_object(struct uverbs_attr_bundle *attrs,
+		     struct ib_uverbs_async_event_file *async_file,
+		     const struct ib_uverbs_queued_event *in)
+{
+	struct ib_uevent_object *uevent;
+	struct ib_uobject *uobj;
+
+	if (in->reserved)
+		return ERR_PTR(-EINVAL);
+	if (!in->obj_type)
+		return in->obj_handle ? ERR_PTR(-EINVAL) : NULL;
+	if (in->obj_type != UVERBS_OBJECT_CQ && in->obj_type != UVERBS_OBJECT_QP)
+		return ERR_PTR(-EINVAL);
+
+	uobj = rdma_lookup_get_uobject(
+		uapi_get_object(attrs->ufile->device->uapi, in->obj_type),
+		attrs->ufile, in->obj_handle, UVERBS_LOOKUP_READ, attrs);
+	if (IS_ERR(uobj))
+		return ERR_CAST(uobj);
+	uevent = container_of(uobj, struct ib_uevent_object, uobject);
+	if (uevent->event_file != async_file) {
+		rdma_lookup_put_uobject(uobj, UVERBS_LOOKUP_READ);
+		return ERR_PTR(-EINVAL);
+	}
+	return uevent;
+}
+
+/*
+ * Queue checkpointed async events on a restored async event file, as
+ * ib_uverbs_async_handler() queues a new one, but ahead of what is queued.
+ *
+ * A queued event is on two lists: through ->list on the file's
+ * ev_queue.event_list, the FIFO read() takes from the front of, and,
+ * for a CQ or QP event, through ->obj_list on the object's
+ * uevent.event_list, so that destroying the object frees its unread
+ * events (ib_uverbs_release_uevent()). ->counter is the object's
+ * events_reported, which read() increments and the destroy verb returns.
+ * A device or port event is on the file's list only, with no counter.
+ */
+static int UVERBS_HANDLER(UVERBS_METHOD_RESTORE_EVENTS)(
+	struct uverbs_attr_bundle *attrs)
+{
+	struct ib_uverbs_async_event_file *async_file;
+	const struct ib_uverbs_queued_event *in;
+	struct ib_uverbs_event *entry, *tmp;
+	struct ib_uevent_object **objs;
+	struct ib_ucontext *ctx;
+	LIST_HEAD(events);
+	u32 n, i;
+	ssize_t len;
+	int ret;
+
+	ret = restore_check_ucontext(attrs, &ctx);
+	if (ret)
+		return ret;
+
+	async_file = container_of(
+		uverbs_attr_get_uobject(attrs, UVERBS_ATTR_RESTORE_EVENTS_FD),
+		struct ib_uverbs_async_event_file, uobj);
+	len = uverbs_attr_get_len(attrs, UVERBS_ATTR_RESTORE_EVENTS_LIST);
+	if (len <= 0 || len % sizeof(*in))
+		return -EINVAL;
+	n = len / sizeof(*in);
+	in = uverbs_attr_get_alloced_ptr(attrs, UVERBS_ATTR_RESTORE_EVENTS_LIST);
+	if (IS_ERR(in))
+		return PTR_ERR(in);
+
+	objs = kcalloc(n, sizeof(*objs), GFP_KERNEL);
+	if (!objs)
+		return -ENOMEM;
+
+	/*
+	 * Look up and check every entry, and build its event on the local
+	 * list @events, before queueing any, so a refused call changes
+	 * nothing. The read locks taken here keep each object from being
+	 * destroyed until its event is on its list.
+	 */
+	for (i = 0; i < n; i++) {
+		objs[i] = restore_event_object(attrs, async_file, &in[i]);
+		if (IS_ERR(objs[i])) {
+			ret = PTR_ERR(objs[i]);
+			objs[i] = NULL;
+			goto out;
+		}
+		entry = kmalloc_obj(*entry, GFP_KERNEL_ACCOUNT);
+		if (!entry) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		entry->desc.async.element = in[i].element;
+		entry->desc.async.event_type = in[i].event_type;
+		entry->desc.async.reserved = 0;
+		entry->counter = objs[i] ? &objs[i]->events_reported : NULL;
+		list_add_tail(&entry->list, &events);
+	}
+
+	/* read(), the event handlers and destroy change both lists under it. */
+	spin_lock_irq(&async_file->ev_queue.lock);
+	if (async_file->ev_queue.is_closed) {
+		spin_unlock_irq(&async_file->ev_queue.lock);
+		ret = -EIO;
+		goto out;
+	}
+	/* @events is in entry order, so the i-th event is for objs[i]. */
+	i = 0;
+	list_for_each_entry(entry, &events, list) {
+		if (objs[i])
+			list_add_tail(&entry->obj_list, &objs[i]->event_list);
+		i++;
+	}
+	/*
+	 * Move the events, in order, to the front of the file's queue, ahead
+	 * of any the restored objects raised already, and leave @events
+	 * empty so the cleanup below frees none of them.
+	 */
+	list_splice_init(&events, &async_file->ev_queue.event_list);
+	spin_unlock_irq(&async_file->ev_queue.lock);
+
+	/*
+	 * As for a new event: wake a reader blocked in read() or poll() on
+	 * the file, and send SIGIO if its owner set O_ASYNC.
+	 */
+	wake_up_interruptible(&async_file->ev_queue.poll_wait);
+	kill_fasync(&async_file->ev_queue.async_queue, SIGIO, POLL_IN);
+
+out:
+	/* Nonempty only on failure: events built but never queued. */
+	list_for_each_entry_safe(entry, tmp, &events, list)
+		kfree(entry);
+	for (i = 0; i < n; i++)
+		if (objs[i])
+			rdma_lookup_put_uobject(&objs[i]->uobject,
+						UVERBS_LOOKUP_READ);
+	kfree(objs);
+	return ret;
+}
+
+DECLARE_UVERBS_NAMED_METHOD(
+	UVERBS_METHOD_RESTORE_EVENTS,
+	UVERBS_ATTR_FD(UVERBS_ATTR_RESTORE_EVENTS_FD,
+		       UVERBS_OBJECT_ASYNC_EVENT,
+		       UVERBS_ACCESS_READ,
+		       UA_MANDATORY),
+	UVERBS_ATTR_PTR_IN(UVERBS_ATTR_RESTORE_EVENTS_LIST,
+			   UVERBS_ATTR_MIN_SIZE(sizeof(struct ib_uverbs_queued_event)),
+			   UA_MANDATORY,
+			   UA_ALLOC_AND_COPY));
+
 DECLARE_UVERBS_GLOBAL_METHODS(UVERBS_OBJECT_RESTORE,
 			      &UVERBS_METHOD(UVERBS_METHOD_RESTORE_PD),
 			      &UVERBS_METHOD(UVERBS_METHOD_RESTORE_MR),
 			      &UVERBS_METHOD(UVERBS_METHOD_RESTORE_CQ),
-			      &UVERBS_METHOD(UVERBS_METHOD_RESTORE_QP));
+			      &UVERBS_METHOD(UVERBS_METHOD_RESTORE_QP),
+			      &UVERBS_METHOD(UVERBS_METHOD_RESTORE_EVENTS));
 
 const struct uapi_definition uverbs_def_obj_restore[] = {
 	UAPI_DEF_CHAIN_OBJ_TREE_NAMED(UVERBS_OBJECT_RESTORE),

@@ -100,6 +100,8 @@ enum uverbs_methods_device {
  * absence of either callback yields -EOPNOTSUPP / -EPERM respectively.
  *
  * The CHECKPOINT_* methods only read, and run on any context.
+ * RESTORE_EVENTS installs no uobject; it queues events on a restored async
+ * event file.
  */
 enum uverbs_methods_restore {
 	UVERBS_METHOD_RESTORE_PD,
@@ -109,6 +111,7 @@ enum uverbs_methods_restore {
 	UVERBS_METHOD_CHECKPOINT_QUERY_EVENTS,
 	UVERBS_METHOD_CHECKPOINT_QUERY_DEFAULT_ASYNC,
 	UVERBS_METHOD_CHECKPOINT_PEEK_EVENTS,
+	UVERBS_METHOD_RESTORE_EVENTS,
 };
 
 enum uverbs_attrs_restore_pd {
@@ -427,6 +430,23 @@ enum uverbs_attrs_checkpoint_peek_events {
 	UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_LIST,
 	/* __u32, the number of events queued, which may exceed what fit */
 	UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_TOTAL,
+};
+
+/*
+ * Queue events on a restored async event file, in restore mode only.
+ * They go ahead of every event already queued, in the order given, so
+ * events carried over from a checkpoint stay older than those raised since
+ * their objects were restored. A call that fails queues nothing.
+ */
+enum uverbs_attrs_restore_events {
+	/* FD reference into UVERBS_OBJECT_ASYNC_EVENT */
+	UVERBS_ATTR_RESTORE_EVENTS_FD,
+	/*
+	 * Array of struct ib_uverbs_queued_event. Each object must be a CQ
+	 * or QP of this context whose async event file is FD's; an event
+	 * with obj_type 0 is a device or port event.
+	 */
+	UVERBS_ATTR_RESTORE_EVENTS_LIST,
 };
 
 enum uverbs_attrs_invoke_write_cmd_attr_ids {
