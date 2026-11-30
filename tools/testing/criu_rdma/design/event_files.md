@@ -529,10 +529,15 @@ Async events differ by type and object, so they are carried as a list.
   };
   ```
 
-  The output array and a `__u64` total follow `INFO_HANDLES`: the
-  kernel fills as many entries as fit and returns the full count, and
-  CRIU retries with a larger buffer if the count is bigger. Entries are
-  copied to a kernel buffer under `ev_queue->lock`, then to userspace.
+  The optional output array and a `__u32` total follow `INFO_HANDLES`:
+  the kernel fills as many entries as fit and returns the full count, and
+  CRIU retries with a larger buffer if the count is bigger. Without the
+  array it returns only the count. Entries are copied to a kernel buffer
+  under `ev_queue->lock`, then to userspace.
+- **One call holds at most 2730 events.** An attribute's length is 16
+  bits, so an array is at most 65535 bytes, 2730 entries. Neither method
+  takes an offset. CRIU refuses to dump an async file with more queued
+  events than that, naming the file and the count.
 - **Finding the object.** The kernel derives `obj_type` and
   `obj_handle` from the event. `event->counter` is
   `&ib_uevent_object.events_reported`, and the uobject's `uapi_object`
@@ -556,12 +561,19 @@ runs.
   (`rdma_alloc_begin_uobject_at_handle()`), so the source handle names
   the restored object.
 - It refuses an entry whose object uses a different async file than the
-  one passed.
+  one passed, an object that is not a CQ or QP, a device or port event
+  with a handle, and a set `reserved`. It looks up and checks every entry
+  before queueing any, so a refused call queues nothing.
+- `element` and `event_type` are queued as given. For a CQ or QP event
+  `element` is the object's `user_handle`, which RESTORE_CQ and
+  RESTORE_QP have restored, so the image's value is the right one.
 - **Order.** The buffered events are older than anything the
   destination raises, and a restored CQ or QP is live from its RESTORE
   call, so live events can already be queued when RESTORE_EVENTS runs.
   RESTORE_EVENTS therefore inserts the buffered events at the head of
   the queue, in their original order, ahead of anything already there.
+  Each call goes ahead of the previous ones, so CRIU passes a file's
+  events in one call.
 - **Device and port events** are re-queued as they were, with a NULL
   counter. Dropping them could hang an application waiting for
   `IB_EVENT_PORT_ACTIVE`. One that is stale on the destination, such as
@@ -756,22 +768,26 @@ A probe in `tools/testing/criu_rdma/probes`, without migration:
 - the counters before and after the process reads an armed completion
   and an async event (`ibv_ack_cq_events` does not change them);
 - `events_queued` and `comp_events_queued` with one unread completion;
-- CHECKPOINT_PEEK_EVENTS with an unread QP event and a port event
-  queued: the entries in order, each with the right object, and the
-  queue still intact afterwards (the process then reads the same
-  events);
+- CHECKPOINT_PEEK_EVENTS with an unread QP event queued: the entry with
+  the right object, the count alone without an array, and the queue
+  still intact afterwards (the process then reads the same event);
+- RESTORE_EVENTS of a CQ event and then of two port events: the port
+  events come first, in order, then the CQ event; the CQ counts it as
+  queued and, once read, as reported;
 - negative cases: neither or both handles, a channel FD passed to
   PEEK_EVENTS, a channel FD from another context in RESTORE_CQ,
   `COMP_EVENTS_QUEUED` without `COMP_CHANNEL`, RESTORE_CQ and
   RESTORE_QP without `EVENT_FD` before the default exists, seeding or
-  RESTORE_EVENTS on a non-restore context, and RESTORE_EVENTS naming an
-  object on another file.
+  RESTORE_EVENTS on a non-restore context, and RESTORE_EVENTS naming a
+  CQ on no async file, a PD, or with `reserved` set, after which the
+  queue is unchanged.
 
-`probes/event_files_probe` covers these except CHECKPOINT_PEEK_EVENTS,
-RESTORE_EVENTS and seeding, which are phase 2. It passed on CX-7
+`probes/event_files_probe` covers these. Phase 1 passed on CX-7
 (mlx5_0 and mlx5_1, the completion event through mlx5_1's GID 0) and on
 rxe over the same host's eth3, which also takes the restore-mode
-refusals (2026-11-24).
+refusals (2026-11-24). The RESTORE_EVENTS cases need a restore-mode
+context, so only rxe runs them without a migration. With phase 2 it
+passed on CX-7 (mlx5_1, GID 0) and on rxe over eth3 (2026-12-02).
 
 End-to-end, in the CRIU gates:
 

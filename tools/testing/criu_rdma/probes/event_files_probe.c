@@ -14,12 +14,16 @@
  *   context;
  * - the counters around a completion event (a self-loop RC SEND through
  *   GID <sgid_index>; skipped without it) and a QP async event
- *   (LAST_WQE_REACHED from a QP on an SRQ moved to error);
- * - refusals: QUERY_EVENTS with neither handle or both, RESTORE_CQ on a
- *   context not in restore mode, and a channel from another context. On
- *   rxe a restore-mode context also checks RESTORE_CQ and RESTORE_QP
- *   without EVENT_FD before and after a default async file exists, and
- *   COMP_EVENTS_QUEUED with and without COMP_CHANNEL.
+ *   (LAST_WQE_REACHED from a QP on an SRQ moved to error), and
+ *   CHECKPOINT_PEEK_EVENTS of that event, which must leave it queued;
+ * - refusals: QUERY_EVENTS with neither handle or both, RESTORE_CQ and
+ *   RESTORE_EVENTS on a context not in restore mode, PEEK_EVENTS on a
+ *   completion channel, and a channel from another context. On rxe a
+ *   restore-mode context also checks RESTORE_CQ and RESTORE_QP without
+ *   EVENT_FD before and after a default async file exists,
+ *   COMP_EVENTS_QUEUED with and without COMP_CHANNEL, and RESTORE_EVENTS:
+ *   each call's events go ahead of those queued, in order, a refused call
+ *   queues nothing, and a CQ event counts on the CQ once read.
  *
  * Every ioctl carries the driver's ID, and contexts and CQs made by hand
  * need driver data, so it runs on mlx5 and rxe only. Prints PASS, FAIL
@@ -62,6 +66,16 @@ struct uobj_events {
 	uint32_t comp_events_queued;
 };
 _Static_assert(sizeof(struct uobj_events) == 32, "struct ib_uverbs_uobj_events");
+
+/* include/uapi/rdma/ib_user_ioctl_verbs.h */
+struct queued_event {
+	uint64_t element;
+	uint32_t event_type;
+	uint32_t obj_type;
+	uint32_t obj_handle;
+	uint32_t reserved;
+};
+_Static_assert(sizeof(struct queued_event) == 24, "struct ib_uverbs_queued_event");
 
 /* struct mlx5_ib_alloc_ucontext_req_v2, up to lib_caps */
 struct mlx5_uctx_req {
@@ -247,6 +261,31 @@ static int query_default_async(int fd, uint32_t *id)
 	*id = UINT32_MAX;
 	call_init(&c, UVERBS_OBJECT_RESTORE, UVERBS_METHOD_CHECKPOINT_QUERY_DEFAULT_ASYNC);
 	attr_out(&c, UVERBS_ATTR_CHECKPOINT_QUERY_DEFAULT_ASYNC_ID, id, sizeof(*id));
+	return call_do(fd, &c);
+}
+
+/* Up to @max of @efd's queued events into @ev, or only the total if @max is 0. */
+static int peek_events(int fd, int efd, struct queued_event *ev, unsigned int max,
+		       uint32_t *total)
+{
+	struct call c;
+
+	*total = UINT32_MAX;
+	call_init(&c, UVERBS_OBJECT_RESTORE, UVERBS_METHOD_CHECKPOINT_PEEK_EVENTS);
+	attr_handle(&c, UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_FD, efd);
+	if (max)
+		attr_out(&c, UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_LIST, ev, max * sizeof(*ev));
+	attr_out(&c, UVERBS_ATTR_CHECKPOINT_PEEK_EVENTS_TOTAL, total, sizeof(*total));
+	return call_do(fd, &c);
+}
+
+static int restore_events(int fd, int efd, const struct queued_event *ev, unsigned int n)
+{
+	struct call c;
+
+	call_init(&c, UVERBS_OBJECT_RESTORE, UVERBS_METHOD_RESTORE_EVENTS);
+	attr_handle(&c, UVERBS_ATTR_RESTORE_EVENTS_FD, efd);
+	attr_in(&c, UVERBS_ATTR_RESTORE_EVENTS_LIST, ev, n * sizeof(*ev));
 	return call_do(fd, &c);
 }
 
@@ -624,10 +663,12 @@ static void async_event_counters(struct ibv_context *ctx, struct ibv_pd *pd,
 		.cap = { .max_send_wr = 1, .max_send_sge = 1 },
 	};
 	struct ibv_qp_attr a = { .qp_state = IBV_QPS_ERR };
+	struct queued_event qe[4];
 	struct ibv_async_event e;
 	struct uobj_events ev;
 	struct ibv_srq *srq;
 	struct ibv_qp *qp = NULL;
+	uint32_t total;
 	int ret;
 
 	srq = ibv_create_srq(pd, &sia);
@@ -645,6 +686,18 @@ static void async_event_counters(struct ibv_context *ctx, struct ibv_pd *pd,
 	check(fdnum(ctx->async_fd, "events_queued") == 1,
 	      "default async file: events_queued %lld with one unread",
 	      fdnum(ctx->async_fd, "events_queued"));
+	ret = peek_events(ctx->cmd_fd, ctx->async_fd, NULL, 0, &total);
+	check(!ret && total == 1, "PEEK_EVENTS with no list: rc %d total %u", ret, total);
+	memset(qe, 0xff, sizeof(qe));
+	ret = peek_events(ctx->cmd_fd, ctx->async_fd, qe, 4, &total);
+	check(!ret && total == 1 && qe[0].element == (uintptr_t)qp &&
+	      qe[0].event_type == IBV_EVENT_QP_LAST_WQE_REACHED &&
+	      qe[0].obj_type == UVERBS_OBJECT_QP && qe[0].obj_handle == qp->handle &&
+	      !qe[0].reserved && qe[1].element == UINT64_MAX,
+	      "PEEK_EVENTS: rc %d total %u element 0x%llx event_type %u obj_type %u obj_handle %u",
+	      ret, total, (unsigned long long)qe[0].element, qe[0].event_type,
+	      qe[0].obj_type, qe[0].obj_handle);
+	/* So the queries below also show the peek dequeued nothing. */
 	ret = query_events(ctx->cmd_fd, -1, qp->handle, &ev);
 	check(!ret && ev.async_events_queued == 1 && ev.async_events_reported == 0,
 	      "QP with an unread event: async_events_queued %u async_events_reported %u",
@@ -657,6 +710,8 @@ static void async_event_counters(struct ibv_context *ctx, struct ibv_pd *pd,
 	check(!ret && ev.async_events_queued == 0 && ev.async_events_reported == 1,
 	      "QP after the read: async_events_queued %u async_events_reported %u",
 	      ev.async_events_queued, ev.async_events_reported);
+	ret = peek_events(ctx->cmd_fd, ctx->async_fd, qe, 4, &total);
+	check(!ret && total == 0, "PEEK_EVENTS after the read: rc %d total %u", ret, total);
 	ibv_ack_async_event(&e);
 	ret = query_events(ctx->cmd_fd, -1, qp->handle, &ev);
 	check(!ret && ev.async_events_reported == 1,
@@ -745,6 +800,67 @@ static void own_contexts(const char *cdev, struct ibv_comp_channel *ch,
 	close(nfd);
 }
 
+/*
+ * RESTORE_EVENTS on restore-mode context @fd with async file @afd. @nofile_cq
+ * is a CQ created before the context had an async file.
+ */
+static void restore_events_order(int fd, int afd, uint32_t nofile_cq)
+{
+	struct queued_event qe[4], bad;
+	struct ib_uverbs_async_event_desc d;
+	struct uobj_events ev;
+	uint32_t cq, total;
+	int ret;
+
+	ret = create_cq(fd, afd, 0x77, &cq);
+	if (!check(!ret, "RESTORE_EVENTS: CQ on the async file: %s", strerror(-ret)))
+		return;
+	qe[0] = (struct queued_event){ .element = 0x77, .event_type = IBV_EVENT_CQ_ERR,
+				       .obj_type = UVERBS_OBJECT_CQ, .obj_handle = cq };
+	ret = restore_events(fd, afd, qe, 1);
+	check(!ret, "RESTORE_EVENTS, a CQ event: %s", strerror(-ret));
+	qe[0] = (struct queued_event){ .element = 1, .event_type = IBV_EVENT_PORT_ACTIVE };
+	qe[1] = (struct queued_event){ .element = 1, .event_type = IBV_EVENT_PORT_ERR };
+	ret = restore_events(fd, afd, qe, 2);
+	check(!ret, "RESTORE_EVENTS, two port events: %s", strerror(-ret));
+
+	bad = (struct queued_event){ .element = 2, .obj_type = UVERBS_OBJECT_CQ,
+				     .obj_handle = nofile_cq };
+	ret = restore_events(fd, afd, &bad, 1);
+	check(ret == -EINVAL, "RESTORE_EVENTS for a CQ on no async file: %s", strerror(-ret));
+	bad = (struct queued_event){ .element = 2, .obj_type = UVERBS_OBJECT_PD,
+				     .obj_handle = nofile_cq };
+	ret = restore_events(fd, afd, &bad, 1);
+	check(ret == -EINVAL, "RESTORE_EVENTS for a PD: %s", strerror(-ret));
+	qe[0] = (struct queued_event){ .element = 2, .event_type = IBV_EVENT_PORT_ACTIVE };
+	qe[1] = (struct queued_event){ .element = 2, .reserved = 1 };
+	ret = restore_events(fd, afd, qe, 2);
+	check(ret == -EINVAL, "RESTORE_EVENTS with reserved set: %s", strerror(-ret));
+
+	memset(qe, 0, sizeof(qe));
+	ret = peek_events(fd, afd, qe, 4, &total);
+	check(!ret && total == 3 && qe[0].event_type == IBV_EVENT_PORT_ACTIVE &&
+	      qe[1].event_type == IBV_EVENT_PORT_ERR && qe[2].event_type == IBV_EVENT_CQ_ERR &&
+	      qe[2].element == 0x77 && qe[2].obj_type == UVERBS_OBJECT_CQ &&
+	      qe[2].obj_handle == cq,
+	      "queue after the calls, refused ones adding nothing: total %u types %u %u %u",
+	      total, qe[0].event_type, qe[1].event_type, qe[2].event_type);
+	ret = query_events(fd, cq, -1, &ev);
+	check(!ret && ev.async_events_queued == 1 && !ev.async_events_reported,
+	      "CQ with a restored event: async_events_queued %u async_events_reported %u",
+	      ev.async_events_queued, ev.async_events_reported);
+	check(read(afd, &d, sizeof(d)) == sizeof(d) && d.event_type == IBV_EVENT_PORT_ACTIVE &&
+	      d.element == 1, "first read: the first event of the last call");
+	check(read(afd, &d, sizeof(d)) == sizeof(d) && d.event_type == IBV_EVENT_PORT_ERR,
+	      "second read");
+	check(read(afd, &d, sizeof(d)) == sizeof(d) && d.event_type == IBV_EVENT_CQ_ERR &&
+	      d.element == 0x77, "third read: the CQ event");
+	ret = query_events(fd, cq, -1, &ev);
+	check(!ret && !ev.async_events_queued && ev.async_events_reported == 1,
+	      "CQ after reading its event: async_events_queued %u async_events_reported %u",
+	      ev.async_events_queued, ev.async_events_reported);
+}
+
 /* rxe opens a restore-mode context without a migration. */
 static void restore_context(const char *cdev)
 {
@@ -788,6 +904,7 @@ static void restore_context(const char *cdev)
 		      strerror(-ret));
 		close(ch);
 	}
+	restore_events_order(fd, afd, cq);
 	close(afd);
 out:
 	close(fd);
@@ -912,6 +1029,10 @@ int main(int argc, char **argv)
 	ret = restore_cq(ctx->cmd_fd, 0xfff0, -1, -1, 1, -1);
 	check(ret == -EPERM, "RESTORE_CQ seeding a counter outside restore mode: %s",
 	      strerror(-ret));
+	ret = peek_events(ctx->cmd_fd, ch->fd, NULL, 0, &id);
+	check(ret < 0, "PEEK_EVENTS on a completion channel refused: %s", strerror(-ret));
+	ret = restore_events(ctx->cmd_fd, ex, &(struct queued_event){ .element = 1 }, 1);
+	check(ret == -EPERM, "RESTORE_EVENTS outside restore mode: %s", strerror(-ret));
 
 	/* Counters */
 	if (argc == 3)
