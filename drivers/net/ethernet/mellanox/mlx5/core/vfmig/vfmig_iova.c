@@ -273,8 +273,11 @@ vfmig_iova_find_locked(struct vfmig_iova_domain *dom, u64 iova)
 	return NULL;
 }
 
-/* dom->lock held. Inserts @new keyed by iova; sorted ascending. */
-static void
+/*
+ * dom->lock held. Inserts @new keyed by iova; sorted ascending. Returns 0
+ * or a negative errno, in which case @new is not in the registry.
+ */
+static int
 vfmig_iova_insert_locked(struct vfmig_iova_domain *dom,
 			 struct vfmig_iova_page *new)
 {
@@ -284,11 +287,12 @@ vfmig_iova_insert_locked(struct vfmig_iova_domain *dom,
 		if (p->iova > new->iova) {
 			list_add_tail(&new->node, &p->node);
 			dom->n_pages++;
-			return;
+			return 0;
 		}
 	}
 	list_add_tail(&new->node, &dom->pages);
 	dom->n_pages++;
+	return 0;
 }
 
 /*
@@ -400,24 +404,33 @@ vfmig_iova_install_page_locked(struct vfmig_iova_domain *dom,
 	p->slot		= slot;
 	p->instance_key	= instance_key;
 
+	/*
+	 * Register before linking: a registry insert can fail, and failing
+	 * here leaves no arena mapping to unwind.
+	 */
+	err = vfmig_iova_insert_locked(dom, p);
+	if (err)
+		goto err_free_page;
+
 	err = dma_iova_link(vfmig_dom_dev(dom), &dom->arena,
 			    page_to_phys(p->page), vfmig_arena_off(dom, iova),
 			    len, DMA_BIDIRECTIONAL, 0);
 	if (err)
-		goto err_free_page;
+		goto err_remove;
 	err = dma_iova_sync(vfmig_dom_dev(dom), &dom->arena,
 			    vfmig_arena_off(dom, iova), len);
 	if (err) {
 		dma_iova_unlink(vfmig_dom_dev(dom), &dom->arena,
 				vfmig_arena_off(dom, iova), len,
 				DMA_BIDIRECTIONAL, 0);
-		goto err_free_page;
+		goto err_remove;
 	}
 
-	vfmig_iova_insert_locked(dom, p);
 	*out_p = p;
 	return 0;
 
+err_remove:
+	vfmig_iova_remove_locked(dom, p);
 err_free_page:
 	__free_pages(p->page, order);
 err_free_p:
@@ -480,26 +493,33 @@ vfmig_iova_install_external_phys_locked(struct vfmig_iova_domain *dom,
 	p->instance_key	= instance_key;
 	p->external	= true;
 
+	/* Register before linking; see vfmig_iova_install_page_locked(). */
+	err = vfmig_iova_insert_locked(dom, p);
+	if (err)
+		goto err_free_p;
+
 	err = dma_iova_link(vfmig_dom_dev(dom), &dom->arena, phys,
 			    vfmig_arena_off(dom, iova), len,
 			    DMA_BIDIRECTIONAL, 0);
-	if (err) {
-		kfree(p);
-		return err;
-	}
+	if (err)
+		goto err_remove;
 	err = dma_iova_sync(vfmig_dom_dev(dom), &dom->arena,
 			    vfmig_arena_off(dom, iova), len);
 	if (err) {
 		dma_iova_unlink(vfmig_dom_dev(dom), &dom->arena,
 				vfmig_arena_off(dom, iova), len,
 				DMA_BIDIRECTIONAL, 0);
-		kfree(p);
-		return err;
+		goto err_remove;
 	}
 
-	vfmig_iova_insert_locked(dom, p);
 	*out_p = p;
 	return 0;
+
+err_remove:
+	vfmig_iova_remove_locked(dom, p);
+err_free_p:
+	kfree(p);
+	return err;
 }
 
 /*
@@ -1567,7 +1587,13 @@ vfmig_iova_install_external_placeholder_locked(struct vfmig_iova_domain *dom,
 		return err;
 	}
 
-	vfmig_iova_insert_locked(dom, p);
+	err = vfmig_iova_insert_locked(dom, p);
+	if (err) {
+		rb_erase(&p->user_index_node, &dom->user_index);
+		kfree(p);
+		return err;
+	}
+
 	*out_p = p;
 	return 0;
 }
