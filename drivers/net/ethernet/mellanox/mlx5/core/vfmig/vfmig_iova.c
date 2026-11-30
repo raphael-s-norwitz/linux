@@ -20,6 +20,7 @@
 #include <linux/iommu.h>
 #include <linux/iommu-dma.h>
 #include <linux/list.h>
+#include <linux/maple_tree.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
@@ -43,12 +44,13 @@
  * domain. @iova/@len identify the IOMMU mapping; @page/@vaddr are the
  * host-side handles. @len is always a multiple of PAGE_SIZE.
  *
+ * The entry is indexed in dom->pages over [@iova, @iova + @len).
+ *
  * @slot tags which IOVA sub-window the entry belongs to; @instance_key
  * is the per-slot identifier described in the vfmig_iova.h header doc.
  * Both are stamped by alloc_slot() at create time.
  */
 struct vfmig_iova_page {
-	struct list_head node;	/* dom->pages, sorted by iova ascending */
 	u64		 iova;
 	size_t		 len;
 	struct page	*page;
@@ -101,7 +103,7 @@ struct vfmig_iova_page {
 	 * destroy_page_locked can tell membership via RB_EMPTY_NODE. The
 	 * index lets the destination RESTORE_X bind path resolve a verb-
 	 * supplied (kind, fw_id) to its placeholder sibling chain in
-	 * O(log n) instead of walking the whole iova-sorted dom->pages.
+	 * O(log n) instead of walking the whole IOVA-ordered dom->pages.
 	 */
 	struct rb_node	 user_index_node;
 };
@@ -151,7 +153,16 @@ struct vfmig_iova_domain {
 	 */
 	u64		     next_auto_key[VFMIG_IOVA_NR_SLOTS];
 
-	struct list_head     pages;	/* of vfmig_iova_page, sorted */
+	/*
+	 * Every vfmig_iova_page, indexed by the IOVA range it covers. A
+	 * VF with many user objects holds one entry per pinned umem
+	 * segment (hundreds of thousands), and each map, unmap, retag and
+	 * replay looks one up by IOVA, so this must not be a linear search.
+	 * Ranges never overlap; iteration is in ascending IOVA order, which
+	 * SAVE relies on. Guarded by @lock (the tree's own lock nests inside
+	 * it and is never contended).
+	 */
+	struct maple_tree    pages;
 	unsigned int	     n_pages;
 
 	/*
@@ -159,7 +170,7 @@ struct vfmig_iova_domain {
 	 * subset of @pages carrying a non-NONE kind byte. Lets the
 	 * destination-side RESTORE_X bind path map a verb-supplied
 	 * (kind, fw_id) to its awaiting_bind placeholder sibling chain
-	 * without walking the whole iova-sorted @pages list.
+	 * without walking the whole IOVA-ordered @pages index.
 	 *
 	 * @awaiting_bind_hits: incremented once per successful
 	 * vfmig_iova_bind_user_object() (one bind == one uobject). A
@@ -264,33 +275,28 @@ vfmig_iova_find_locked(struct vfmig_iova_domain *dom, u64 iova)
 {
 	struct vfmig_iova_page *p;
 
-	list_for_each_entry(p, &dom->pages, node) {
-		if (p->iova == iova)
-			return p;
-		if (p->iova > iova)
-			return NULL;	/* sorted: gone past it */
-	}
-	return NULL;
+	/* The tree returns the entry covering @iova; we want an exact start. */
+	p = mtree_load(&dom->pages, iova);
+	if (p && p->iova != iova)
+		return NULL;
+	return p;
 }
 
 /*
- * dom->lock held. Inserts @new keyed by iova; sorted ascending. Returns 0
- * or a negative errno, in which case @new is not in the registry.
+ * dom->lock held. Registers @new over [iova, iova + len). Returns -EEXIST
+ * if any part of that range is already registered, -ENOMEM if the index
+ * could not grow, else 0. On error @new is not in the registry.
  */
 static int
 vfmig_iova_insert_locked(struct vfmig_iova_domain *dom,
-			 struct vfmig_iova_page *new)
+			 struct vfmig_iova_page *new, gfp_t gfp)
 {
-	struct vfmig_iova_page *p;
+	int err;
 
-	list_for_each_entry(p, &dom->pages, node) {
-		if (p->iova > new->iova) {
-			list_add_tail(&new->node, &p->node);
-			dom->n_pages++;
-			return 0;
-		}
-	}
-	list_add_tail(&new->node, &dom->pages);
+	err = mtree_insert_range(&dom->pages, new->iova,
+				 new->iova + new->len - 1, new, gfp);
+	if (err)
+		return err;
 	dom->n_pages++;
 	return 0;
 }
@@ -303,7 +309,7 @@ static void
 vfmig_iova_remove_locked(struct vfmig_iova_domain *dom,
 			 struct vfmig_iova_page *p)
 {
-	list_del(&p->node);
+	WARN_ON_ONCE(mtree_erase(&dom->pages, p->iova) != p);
 	dom->n_pages--;
 }
 
@@ -314,13 +320,9 @@ vfmig_iova_remove_locked(struct vfmig_iova_domain *dom,
 static struct vfmig_iova_page *
 vfmig_iova_first_from_locked(struct vfmig_iova_domain *dom, u64 start)
 {
-	struct vfmig_iova_page *p;
+	unsigned long index = start;
 
-	list_for_each_entry(p, &dom->pages, node) {
-		if (p->iova + p->len > start)
-			return p;
-	}
-	return NULL;
+	return mt_find(&dom->pages, &index, ULONG_MAX);
 }
 
 /* dom->lock held. Returns the entry following @p in IOVA order, or NULL. */
@@ -328,9 +330,9 @@ static struct vfmig_iova_page *
 vfmig_iova_next_locked(struct vfmig_iova_domain *dom,
 		       struct vfmig_iova_page *p)
 {
-	if (list_is_last(&p->node, &dom->pages))
-		return NULL;
-	return list_next_entry(p, node);
+	unsigned long index = p->iova + p->len;
+
+	return mt_find(&dom->pages, &index, ULONG_MAX);
 }
 
 /*
@@ -371,8 +373,6 @@ vfmig_iova_install_page_locked(struct vfmig_iova_domain *dom,
 	if (iova < vfmig_iova_slot_base(dom, slot) ||
 	    iova + len > vfmig_iova_slot_end(dom, slot))
 		return -ERANGE;
-	if (vfmig_iova_find_locked(dom, iova))
-		return -EEXIST;
 
 	/*
 	 * The backing page must be lowmem so page_address() works and the
@@ -405,10 +405,11 @@ vfmig_iova_install_page_locked(struct vfmig_iova_domain *dom,
 	p->instance_key	= instance_key;
 
 	/*
-	 * Register before linking: a registry insert can fail, and failing
+	 * Register before linking: the insert fails with -EEXIST if the
+	 * range overlaps an existing entry, or with -ENOMEM, and failing
 	 * here leaves no arena mapping to unwind.
 	 */
-	err = vfmig_iova_insert_locked(dom, p);
+	err = vfmig_iova_insert_locked(dom, p, gfp);
 	if (err)
 		goto err_free_page;
 
@@ -477,8 +478,6 @@ vfmig_iova_install_external_phys_locked(struct vfmig_iova_domain *dom,
 		if (iova < lo || iova + len > vfmig_iova_slot_end(dom, slot))
 			return -ERANGE;
 	}
-	if (vfmig_iova_find_locked(dom, iova))
-		return -EEXIST;
 
 	p = kzalloc(sizeof(*p), gfp);
 	if (!p)
@@ -494,7 +493,7 @@ vfmig_iova_install_external_phys_locked(struct vfmig_iova_domain *dom,
 	p->external	= true;
 
 	/* Register before linking; see vfmig_iova_install_page_locked(). */
-	err = vfmig_iova_insert_locked(dom, p);
+	err = vfmig_iova_insert_locked(dom, p, gfp);
 	if (err)
 		goto err_free_p;
 
@@ -790,7 +789,7 @@ int vfmig_iova_domain_create(struct pci_dev *vf_pdev, u32 vf_id,
 		return -ENOMEM;
 
 	mutex_init(&dom->lock);
-	INIT_LIST_HEAD(&dom->pages);
+	mt_init(&dom->pages);
 	INIT_LIST_HEAD(&dom->kobjs);
 	dom->user_index = RB_ROOT;
 	atomic_long_set(&dom->awaiting_bind_hits, 0);
@@ -996,6 +995,7 @@ void vfmig_iova_domain_destroy(struct vfmig_iova_domain *dom)
 		vfmig_iova_remove_locked(dom, p);
 		vfmig_iova_destroy_page_locked(dom, p, arena_live);
 	}
+	mtree_destroy(&dom->pages);
 	list_for_each_entry_safe(k, ktmp, &dom->kobjs, node) {
 		list_del(&k->node);
 		kfree(k);
@@ -1564,8 +1564,6 @@ vfmig_iova_install_external_placeholder_locked(struct vfmig_iova_domain *dom,
 	if (iova < vfmig_iova_user_page_start(dom) ||
 	    iova + len > vfmig_iova_slot_end(dom, slot))
 		return -ERANGE;
-	if (vfmig_iova_find_locked(dom, iova))
-		return -EEXIST;
 
 	p = kzalloc(sizeof(*p), gfp);
 	if (!p)
@@ -1587,7 +1585,7 @@ vfmig_iova_install_external_placeholder_locked(struct vfmig_iova_domain *dom,
 		return err;
 	}
 
-	err = vfmig_iova_insert_locked(dom, p);
+	err = vfmig_iova_insert_locked(dom, p, gfp);
 	if (err) {
 		rb_erase(&p->user_index_node, &dom->user_index);
 		kfree(p);
