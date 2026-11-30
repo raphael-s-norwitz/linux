@@ -139,6 +139,9 @@ builds the helpers that need libibverbs.
   fresh, idle, held by RNR NAKs and freed again. It reports which QPC
   field tells a send held by RNR NAKs from an idle QP, where the PSNs
   show nothing outstanding. Needs an mlx5 device.
+- `probes/qp_sq_state_vf.sh` -- runs `qp_sq_state_probe` on a tracked,
+  migratable VF that it creates on `PF=` and removes at the end. Refuses
+  if the PF already has VFs.
 
 Helpers: `probes/vfmig_fence` raises and lifts the RX fence, optionally
 with `eth`. `probes/rc_pair` drives RC QP pairs between two ib devices

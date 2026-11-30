@@ -145,13 +145,11 @@ So the VHCA has to run from the bind probe, before the buffers exist.
    plugin should, once the PSN drain passes, check the field that marks
    an RNR-held send and fail the dump with the QP named (or warn). The
    process keeps running and the caller can retry, instead of a silent
-   loss after restore. Which field is reliable on CX-7 is not known
-   yet: `probes/qp_sq_state_probe <ibdev> <sgid_index>` compares the
-   candidates across fresh, idle, RNR-held and freed QPs on a kernel
-   with `RESP_SQ_STATE`. If none separates them, document the edge case
-   instead. The kernel side is in this tree; the check belongs to the
-   CRIU plugin's `vfmig_wait_qp_acked()`. Whether the counters cover
-   queued UD sends is a separate question.
+   loss after restore. The field is `hw_sq_wqebb_counter !=
+   sw_sq_wqebb_counter` (see "The RNR-held send check" below). The
+   kernel side is in this tree; the check belongs to the CRIU plugin's
+   `vfmig_wait_qp_acked()`. Whether the counters cover queued UD sends
+   is a separate question.
 2. **Destination: make the loss visible.** After the restore, read each
    restored QP's state and report those that reached ERR before their
    adoption, and count the QP events dropped before adoption (now
@@ -176,12 +174,37 @@ with today's firmware; option 2 is cheap and worth having either way.
   counters, would tell the two apart.
 - Does SUSPEND_VHCA on the source flush or hold UD sends still queued,
   and are their completions written before SAVE?
-- Which `RESP_SQ_STATE` field marks an RNR-held send? Run
-  `probes/qp_sq_state_probe` (non-root, any mlx5 device with a RoCE
-  GID) on a kernel with `RESP_SQ_STATE`; it exits 0 and prints the rule
-  if one separates RNR-held from idle QPs, 1 if none does. Record the
-  answer in the `struct mlx5_ib_vfmig_qp_sq_state` comment and here,
-  then hand it to the CRIU plugin's drain.
+- Does `hw_sq_wqebb_counter` also lag for a send that is in flight
+  without an RNR NAK, or for several outstanding WQEs? The drain needs
+  only the RNR case, since the PSNs already cover the others, but a
+  check that covered both would be simpler.
+
+## The RNR-held send check
+
+`probes/qp_sq_state_probe` reads `RESP_SQ_STATE` from self-loop RC QPs
+(`rnr_retry` 7, RNR timer 491 ms, one one-WQEBB SEND) that are fresh,
+idle, held by RNR NAKs (20 samples, 50 ms apart) and freed by posting
+the receive. CX-7, 2026-11-30, on a PF (`mlx5_1`, GID 0) and on a
+tracked, migratable VF (`probes/qp_sq_state_vf.sh`, `mlx5_2`, GID 0),
+with the same result:
+
+| QP | next_send_psn | last_acked_psn | ssn | WQEBB hw / sw | retry, rnr |
+|---|---|---|---|---|---|
+| fresh | 0 | 0xffffff | 1 | 0 / 0 | 7/7, 7/7 |
+| idle | 1 | 0 | 2 | 1 / 1 | 7/7, 7/7 |
+| RNR-held | 0 | 0xffffff | 1 | 0 / 1 | 7/7, 7/7 |
+| freed | 1 | 0 | 2 | 1 / 1 | 7/7, 7/7 |
+
+- The PSN check shows nothing outstanding in every RNR-held sample.
+- `hw_sq_wqebb_counter != sw_sq_wqebb_counter` in every RNR-held sample
+  and in no idle one.
+- The retry counts do not move with `rnr_retry` 7, and `ssn` runs one
+  ahead of the completed sends, so neither helps.
+
+So after the PSN drain passes, the plugin should fail the dump, naming
+the QP, if the two WQEBB counters differ. Both come from the QUERY_QP
+the drain already issues. They wrap at 2^16, so compare them only for
+equality.
 
 ## Status
 
