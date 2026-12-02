@@ -210,6 +210,28 @@ events_queued:	0
 This is RDMA core only, in `uverbs_main.c`. It adds no generic procfs
 or MM changes.
 
+The uverbs cdev's fdinfo also prints one line per live mapping of its
+context, in `/proc/<pid>/maps` form (start, end, byte offset):
+
+```
+mmap:	7fae5f829000-7fae5f82a000 00900000
+```
+
+Every context on a device maps the same cdev, often at the same
+offsets, so `/proc/<pid>/maps` cannot tell their mappings apart, and
+CRIU's `UPDATE_VMA_MAP` cannot route each one to its restored context.
+These lines can. They come from `ufile->umaps`, the list the core keeps
+for disassociation, read under `umap_lock`, so they cover every mapping
+the driver made with `rdma_user_mmap_io()`, including those split by
+`mprotect()` or copied by `fork()`. They leave out mlx5's clock info
+page (`MLX5_IB_MMAP_CLOCK_INFO`), which `vm_insert_page()` maps. It is
+one read-only page per device, the same in every context, so CRIU can
+map it through any of the device's restored contexts. rxe maps its
+queues without the core's tracking and prints none.
+`probes/event_files_probe` checks this with two libibverbs contexts on
+one device. On CX-7 (mlx5_1, 2026-12-02) each listed its UAR and core
+clock page, two lines, and the two clock info pages were in neither.
+
 Implementation:
 
 - `struct ib_uverbs_event_queue` gets a `u32 id`.

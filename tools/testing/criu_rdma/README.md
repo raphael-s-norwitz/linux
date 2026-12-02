@@ -132,8 +132,10 @@ builds the helpers that need libibverbs.
 - `probes/event_files_probe <ibdev> [sgid_index]` -- checks the event
   file interface of `design/event_files.md` without a migration: fdinfo
   identity, the checkpoint queries, the event counters and the refusals.
-  The completion event check needs a GID for a self-loop RC SEND. The
-  restore-mode refusals need an rxe device.
+  On mlx5 it also checks that the fdinfo `mmap:` lines of two contexts
+  on one device split the cdev's mappings between them. The completion
+  event check needs a GID for a self-loop RC SEND. The restore-mode
+  refusals need an rxe device.
 - `probes/qp_sq_state_probe <ibdev> <sgid_index>` -- reads
   VFMIG_QUERY_QP's send queue state from self-loop RC QPs that are
   fresh, idle, held by RNR NAKs and freed again. It reports which QPC

@@ -6,6 +6,9 @@
  *
  * - fdinfo of the uverbs FD, a completion channel and two async event
  *   files, again after dup(), in a forked child and after SCM_RIGHTS;
+ * - on mlx5, the uverbs FD's "mmap:" lines for two contexts on one
+ *   device: each cdev mapping in /proc/self/maps is listed by exactly one,
+ *   except the per-device clock info page, which neither lists;
  * - CHECKPOINT_QUERY_EVENTS on a CQ with a channel and the default async
  *   file, a CQ with the second async file, and a QP, against fdinfo;
  * - CHECKPOINT_QUERY_DEFAULT_ASYNC on a context from the write GET_CONTEXT,
@@ -861,6 +864,108 @@ static void restore_events_order(int fd, int afd, uint32_t nofile_cq)
 	      ev.async_events_queued, ev.async_events_reported);
 }
 
+struct mapping {
+	unsigned long start, end;
+	unsigned long long off;
+};
+
+/* @cdev's mappings in /proc/self/maps. */
+static int cdev_maps(const char *cdev, struct mapping *v, int max)
+{
+	char line[512], perms[8], path[PATH_MAX];
+	int n = 0;
+	FILE *f;
+
+	f = fopen("/proc/self/maps", "r");
+	if (!f)
+		return -1;
+	while (n < max && fgets(line, sizeof(line), f)) {
+		path[0] = 0;
+		if (sscanf(line, "%lx-%lx %7s %llx %*s %*s %4095s", &v[n].start, &v[n].end,
+			   perms, &v[n].off, path) < 4 || strcmp(path, cdev))
+			continue;
+		n++;
+	}
+	fclose(f);
+	return n;
+}
+
+/* The "mmap:" lines of @fd's fdinfo. */
+static int fdinfo_maps(int fd, struct mapping *v, int max)
+{
+	char path[64], line[256];
+	int n = 0;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
+	f = fopen(path, "r");
+	if (!f)
+		return -1;
+	while (n < max && fgets(line, sizeof(line), f))
+		if (sscanf(line, "mmap: %lx-%lx %llx", &v[n].start, &v[n].end, &v[n].off) == 3)
+			n++;
+	fclose(f);
+	return n;
+}
+
+/* MLX5_IB_MMAP_CLOCK_INFO, from the command byte of the mmap offset. */
+static int mlx5_clock_info(const struct mapping *m)
+{
+	return ((m->off / sysconf(_SC_PAGESIZE)) >> 8 & 0xff) == 7;
+}
+
+static int has_mapping(const struct mapping *v, int n, const struct mapping *m)
+{
+	int i;
+
+	for (i = 0; i < n; i++)
+		if (v[i].start == m->start && v[i].end == m->end && v[i].off == m->off)
+			return 1;
+	return 0;
+}
+
+/*
+ * Two libibverbs contexts on one device share its cdev, so only the
+ * "mmap:" lines of each uverbs FD's fdinfo say which context a mapping
+ * belongs to. mlx5 only: rxe maps its queues without the core's tracking.
+ */
+static void mmap_ownership(struct ibv_device *dev, struct ibv_context *ctx, const char *cdev)
+{
+	struct mapping maps[64], a[64], b[64];
+	int nm, na, nb, nb2, i, alone = 0, both = 0, neither = 0, stale = 0;
+	struct ibv_context *ctx2;
+
+	ctx2 = ibv_open_device(dev);
+	if (!check(!!ctx2, "second ibv_open_device: %s", ctx2 ? "ok" : strerror(errno)))
+		return;
+	nm = cdev_maps(cdev, maps, 64);
+	na = fdinfo_maps(ctx->cmd_fd, a, 64);
+	nb = fdinfo_maps(ctx2->cmd_fd, b, 64);
+	check(na > 0 && nb > 0, "fdinfo mmap lines: %d and %d for two contexts, %d cdev mappings",
+	      na, nb, nm);
+	for (i = 0; i < nm; i++) {
+		int in_a = has_mapping(a, na, &maps[i]), in_b = has_mapping(b, nb, &maps[i]);
+
+		if (mlx5_clock_info(&maps[i]))
+			alone += !in_a && !in_b;
+		else if (in_a && in_b)
+			both++;
+		else if (!in_a && !in_b)
+			neither++;
+	}
+	for (i = 0; i < na; i++)
+		stale += !has_mapping(maps, nm, &a[i]);
+	for (i = 0; i < nb; i++)
+		stale += !has_mapping(maps, nm, &b[i]);
+	check(!both && !neither && !stale,
+	      "every cdev mapping in one context's fdinfo: %d in both, %d in neither, %d listed but not mapped",
+	      both, neither, stale);
+	printf("INFO %d clock info pages, which are per device and in no fdinfo\n", alone);
+	ibv_close_device(ctx2);
+	nb2 = fdinfo_maps(ctx->cmd_fd, b, 64);
+	check(nb2 == na, "first context's mmap lines after closing the second: %d (was %d)", nb2, na);
+}
+
 /* rxe opens a restore-mode context without a migration. */
 static void restore_context(const char *cdev)
 {
@@ -930,7 +1035,7 @@ int main(int argc, char **argv)
 {
 	struct ibv_context *ctx = NULL;
 	struct ibv_comp_channel *ch;
-	struct ibv_device **list;
+	struct ibv_device **list, *dev = NULL;
 	struct ibv_qp_init_attr qia = {
 		.qp_type = IBV_QPT_RC,
 		.cap = { .max_send_wr = 1, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1 },
@@ -955,6 +1060,7 @@ int main(int argc, char **argv)
 	list = ibv_get_device_list(&n);
 	for (i = 0; list && i < n; i++)
 		if (!strcmp(ibv_get_device_name(list[i]), ibdev)) {
+			dev = list[i];
 			ctx = ibv_open_device(list[i]);
 			snprintf(cdev, sizeof(cdev), "/dev/infiniband/%s", list[i]->dev_name);
 		}
@@ -970,6 +1076,10 @@ int main(int argc, char **argv)
 		return 1;
 	def_id = check_event_file(ctx->async_fd, "default async file", "async_event", 1,
 				  ctxn, index);
+	if (drv == DRV_MLX5)
+		mmap_ownership(dev, ctx, cdev);
+	else
+		skip("mmap lines: rxe maps its queues without the core's tracking");
 	ch = ibv_create_comp_channel(ctx);
 	if (!ch)
 		return fprintf(stderr, "ibv_create_comp_channel: %s\n", strerror(errno)), 2;
