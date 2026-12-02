@@ -1133,6 +1133,28 @@ static int ib_uverbs_close(struct inode *inode, struct file *filp)
 	return 0;
 }
 
+/*
+ * One "mmap:" line per live mapping of this file's ucontext, as
+ * /proc/<pid>/maps prints its start, end and offset, so a checkpointer can
+ * tell which context each of a device's mappings belongs to when several
+ * contexts share the cdev. Only mappings the driver made with
+ * rdma_user_mmap_io() are tracked, which leaves out per-device pages such
+ * as mlx5's clock info page. A mapping copied by fork() is listed too.
+ * The addresses are stable only while the mapping processes are frozen.
+ */
+static void ib_uverbs_mmaps_show_fdinfo(struct seq_file *m,
+					struct ib_uverbs_file *file)
+{
+	struct rdma_umap_priv *priv;
+
+	mutex_lock(&file->umap_lock);
+	list_for_each_entry(priv, &file->umaps, list)
+		seq_printf(m, "mmap:\t%08lx-%08lx %08llx\n",
+			   priv->vma->vm_start, priv->vma->vm_end,
+			   (unsigned long long)priv->vma->vm_pgoff << PAGE_SHIFT);
+	mutex_unlock(&file->umap_lock);
+}
+
 static void ib_uverbs_show_fdinfo(struct seq_file *m, struct file *filp)
 {
 	struct ib_uverbs_file *file = filp->private_data;
@@ -1141,6 +1163,7 @@ static void ib_uverbs_show_fdinfo(struct seq_file *m, struct file *filp)
 		return;
 
 	ib_uverbs_fd_show_fdinfo(m, file);
+	ib_uverbs_mmaps_show_fdinfo(m, file);
 }
 
 static const struct file_operations uverbs_fops = {
