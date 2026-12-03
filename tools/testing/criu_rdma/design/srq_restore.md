@@ -1,0 +1,313 @@
+# Restoring shared receive queues
+
+## Summary
+
+CRIU refuses to dump a process that holds an SRQ, and the kernel has
+no way to restore one: `ib_device_ops` has `restore_cq` and
+`restore_qp` but no `restore_srq`, and RESTORE_QP returns -EOPNOTSUPP
+when given an SRQ handle. This note scopes a first version that
+restores basic SRQs, with RC and UD QPs attached to them, on mlx5 and
+then rxe.
+
+v0 covers:
+
+- `IB_SRQT_BASIC` on mlx5, which on ISSI 1 and later firmware is an
+  RMP, and on rxe, which supports no other type.
+- QPs that take their receives from such an SRQ.
+- The SRQ's async events, through the event file work in
+  `event_files.md`.
+
+v0 refuses XRC SRQs (they need XRC domains restored first) and
+tag-matching SRQs (XRQ).
+
+The two drivers differ in where the SRQ's state lives. On mlx5 it is in
+firmware and in user memory, and LOAD carries it, so the restore only
+adopts the firmware object. On rxe it is a kernel ring and a kernel
+`limit`, so the restore rebuilds them from a dump-side image, like
+rxe's CQ and QP rings. mlx5 goes first. rxe shares the core ABI and
+follows, and needs one fix for receives in progress.
+
+The ABI below is a proposal for review.
+
+## What already exists
+
+- **Source tagging.** `mlx5_ib_create_srq()` calls
+  `mlx5_vfmig_retag_user_srq()` after the firmware create. It promotes
+  the IOVA entries of the SRQ's WQE buffer to
+  `VFMIG_HUOBJ_KEY(VFMIG_HUOBJ_KIND_SRQ, srqn)`, so SAVE carries them
+  and LOAD installs placeholders for them. The doorbell page is tagged
+  through the doorbell path, as for CQs and QPs.
+- **Binding.** `vfmig_iova_bind_user_object(dom, kind, id, sgt)` is
+  generic over the kind. CQs and QPs reach it through thin wrappers
+  (`mlx5_vfmig_bind_user_cq`, `mlx5_vfmig_bind_user_qp`) called from
+  `mlx5_ib_umem_restore_cq` / `_qp` in `mem.c`.
+- **QP on an SRQ.** RESTORE_QP declares an optional
+  `UVERBS_ATTR_RESTORE_QP_SRQ_HANDLE` and sets `qp->srq` from it, but
+  the handler refuses it before allocating the uobject.
+- **Dependencies.** A basic SRQ's firmware context (the RMP) refers to
+  its PD only. At create, mlx5 also fills in the device's internal CQ
+  `devr->c0` and XRC domain `devr->xrcdn0`, but the RMP command does
+  not use them. A restore therefore does not need those, nor the
+  default XRC SRQs `devr->s0` / `s1` that a restored VF leaves
+  uncreated.
+- **Readback.** `mlx5_ib_query_srq()` (`ibv_query_srq()`) issues a
+  firmware QUERY_RMP with uid 0 and returns the limit (`lwm`) as
+  `srq_limit`. It works on any SRQ in `dev->srq_table`, regardless of
+  which firmware uid owns the RMP.
+
+## What a restore needs
+
+### mlx5_ib dump query: VFMIG_QUERY_SRQ
+
+A new method of the vfmig object, modelled on VFMIG_QUERY_CQ. Its HANDLE
+is an `UVERBS_OBJECT_SRQ` IDR attribute with READ access.
+
+| Out | Content |
+|---|---|
+| `RESP_BLOB` | `struct mlx5_ib_restore_srq_req`, byte-equal to the RESTORE_SRQ UHW tail |
+| `RESP_USER_HANDLE` | `ibsrq->uobject->user_handle` |
+| `RESP_FW_STATE` | from QUERY_RMP: state, `lwm`, `wq.hw_counter`, `wq.sw_counter` |
+
+```c
+struct mlx5_ib_restore_srq_req {
+	__aligned_u64 buf_addr;	/* source VA of the WQE buffer */
+	__aligned_u64 db_addr;	/* source VA of the doorbell record */
+	__u32	srqn;		/* RMP number to adopt */
+	__u32	wqe_shift;	/* msrq.wqe_shift */
+	__u32	max_wr;		/* msrq.max, a power of two */
+	__u32	max_gs;		/* msrq.max_gs */
+	__u32	flags;		/* MLX5_SRQ_FLAG_*, as at create */
+	__u32	uidx;		/* user index, as at create */
+	__u32	reserved;	/* must be 0 */
+	__u32	reserved2;	/* must be 0 */
+};
+```
+
+`RESP_FW_STATE` is for the harness and for CRIU's dump log. CRIU does
+not need it for the restore.
+
+### Core: UVERBS_METHOD_RESTORE_SRQ
+
+This is a new method of `UVERBS_OBJECT_RESTORE`, like RESTORE_CQ. It is
+restore-mode only and creates the uobject at the image's handle.
+
+| Attribute | Content |
+|---|---|
+| `HANDLE` | the target IDR handle |
+| `PD_HANDLE` | an already restored PD |
+| `TYPE` | `IB_SRQT_BASIC` only in v0 |
+| `MAX_WR`, `MAX_SGE`, `LIMIT` | the source's `ib_srq_attr` |
+| `USER_HANDLE` | the source's `user_handle` |
+| `EVENT_FD` | the SRQ's async file (required in restore mode, as for CQs and QPs) |
+| `ASYNC_EVENTS_REPORTED` | the counter to start from |
+| UHW | `struct mlx5_ib_restore_srq_req` |
+
+The handler fills in `ib_srq` like `ib_create_srq_user()`: device, PD,
+type, `event_handler`, `srq_context`, and the PD's `usecnt`. Then it
+calls `ops.restore_srq()` and links the uevent to its file.
+
+`LIMIT` is the limit as it stood at dump, which is 0 once the limit
+event has fired. Core passes it to the driver in `ib_srq_attr`. mlx5
+ignores it, because the armed state is the firmware's `lwm`, which LOAD
+should carry, so no command is sent. rxe applies it, because its armed
+state is `srq->limit`.
+
+### mlx5_ib: mlx5_ib_restore_srq
+
+This follows `mlx5_ib_restore_cq()`:
+
+1. Validate the UHW: reserved fields zero, `srqn` within 24 bits,
+   `max_wr` a power of two within the device caps, `wqe_shift`
+   consistent with `max_gs`.
+2. Pin the WQE buffer (`ib_umem_pin`) and bind it to the
+   `KIND_SRQ, srqn` placeholder (`mlx5_vfmig_bind_user_srq`, a new
+   wrapper in `mem.c`).
+3. Bind the doorbell page (`mlx5_ib_db_map_user_restore`).
+4. Adopt the RMP without a firmware command, through a new
+   `mlx5_cmd_adopt_srq()` in `srq_cmd.c`. It sets `common.res` to
+   `MLX5_RES_SRQ`, `srqn`, `uid` and the refcount and completion, and
+   then does the `xa_store_irq()` into `dev->srq_table.array` that
+   `mlx5_cmd_create_srq()` does after its firmware create.
+5. Set `msrq.event = mlx5_ib_srq_event` and `ext.xrc.srq_num`.
+
+Before the `xa_store_irq()`, `srq_event_notifier()` finds no SRQ and
+drops the event silently. It should warn, as the CQ path ("Async event
+for bogus CQ") and the QP path (`rsc_event_notifier()`) already do.
+
+### mlx5_ib: QPs on an SRQ
+
+- In core RESTORE_QP, replace the refusal with a lookup of the SRQ
+  handle. Refuse it if it is not a restored basic SRQ of the same
+  context, and take `srq->usecnt` as `ib_create_qp` does.
+- In `mlx5_ib_restore_qp()`, require `rq_wqe_count == 0` when
+  `ibqp->srq` is set, so that `has_rq` is false, and check that the
+  buffer size it computes matches what `create_qp` sizes for a QP with
+  an SRQ (send queue only).
+- Whether to check that the QP's firmware context names the restored
+  SRQ is an open question (see below).
+
+`IB_EVENT_QP_LAST_WQE_REACHED` already reaches the QP's handler through
+the QP path. It only needs `ibqp->srq` to be set.
+
+### rxe
+
+On rxe an SRQ is a `QUEUE_TYPE_FROM_CLIENT` ring (`srq->rq.queue`), set
+up by `rxe_srq_from_init()` and mapped into the process through
+`rxe_mmap`. Userspace writes the WQEs and the producer index, and the
+responder advances the consumer index. Nothing is in firmware or
+pinned user memory. CRIU remaps the ring rather than writing its
+contents back, as for CQ and QP rings, so the restore must rebuild it.
+The rest of the SRQ's state is a few kernel fields: `limit`, `max_wr`,
+`max_sge` and `error`.
+
+Most of the machinery exists already:
+
+- `do_mmap_info()` takes a forced mmap offset, which
+  `rxe_cq_from_init()` and the QP ring setup use on restore.
+  `rxe_srq_from_init()` passes 0.
+- `rxe_query_emit_ring()` captures a ring's in-flight
+  `[consumer, producer)` span, `queue_inflight_restore()` writes it
+  back, and `rxe_qp_seed_ring()` seeds the cursors of a
+  `FROM_CLIENT` ring. The QP receive queue already round-trips this
+  way.
+- `rxe_restore_qp()` already passes `ibqp->srq` into the QP's init
+  attributes, so `rxe_qp_from_init()` skips the private receive
+  queue. `RXE_IB_METHOD_QUERY_QP` already leaves the receive queue
+  cursors and image at zero for a QP on an SRQ.
+- An SRQ's number is its pool index, which a restore cannot keep. That
+  is harmless for basic SRQs, since the number is only used by XRC.
+  `rxe_restore_cq()` makes the same choice for the CQ number.
+
+The pieces to add:
+
+- **`RXE_IB_METHOD_QUERY_SRQ`** on `RXE_IB_OBJECT_MIGRATE`, next to
+  QUERY_CQ. It emits a blob of the ring's mmap offset
+  (`srq->rq.queue->ip->info.offset`), `max_wr`, `max_sge`, `limit`, the
+  producer and consumer, and the image length. Optionally it also
+  emits the in-flight image, plus `user_handle`. It refuses an SRQ in
+  error. The cursors are read under `srq->rq.consumer_lock`.
+- **`rxe_restore_srq()`** in `rxe_verbs.c`. It takes
+  `struct rxe_restore_srq_req` (the blob above) as UHW, larger than
+  8 bytes as the CQ's is. It adds the SRQ to `srq_pool`, and calls
+  `rxe_srq_from_init()` with the forced offset, which needs a new
+  parameter. Then it writes the image back, seeds the cursors, and
+  sets `srq->limit` from the core `LIMIT`.
+- **Receives in progress.** `get_srq_wqe()` advances the SRQ's
+  consumer when the first packet of a message arrives, and keeps the
+  WQE only in the QP's copy, `qp->resp.srq_wqe`, until the last
+  packet completes it. A dump between the two loses that receive: it
+  is in neither the SRQ image nor a QP image. (A QP with its own
+  receive queue keeps the WQE in its ring until completion, so the RQ
+  image still holds it.) QUERY_QP should emit `resp.srq_wqe`, including
+  its DMA progress (`resid`, `cur_sge`, `sge_offset`), whenever
+  `qp->srq && qp->resp.wqe`, and RESTORE_QP should reinstate it. The
+  alternative is for QUERY_QP to refuse such a QP, which leaves the
+  dump retrying until no message is half-received. The first is
+  preferred, because a frozen sender can keep a message half-received
+  indefinitely.
+
+The limit event on rxe is raised synchronously in `get_srq_wqe()`,
+which clears `srq->limit` first. A frozen QP raises nothing, so there
+is no early-event window like mlx5's.
+
+### Event files
+
+- CHECKPOINT_QUERY_EVENTS gains an SRQ handle, which returns
+  `user_handle`, the async file ID, `events_reported` and the queued
+  count, as for CQs and QPs.
+- RESTORE_EVENTS accepts `obj_type == UVERBS_OBJECT_SRQ`.
+- CHECKPOINT_PEEK_EVENTS already reports SRQ events generically.
+
+### CRIU
+
+This is for the CRIU agent:
+
+- Capture each SRQ through netlink (`RDMA_NLDEV_CMD_RES_SRQ_GET`) and
+  VFMIG_QUERY_SRQ on mlx5, or RXE_IB_METHOD_QUERY_SRQ and its image on
+  rxe. On rxe, freeze the context's QPs before the query, so that the
+  cursors and the in-progress receives are stable.
+- Restore SRQs after PDs and before QPs, and pass the SRQ handle to
+  RESTORE_QP. On rxe, map the restored ring at the image's VMA.
+- Lift the dump refusal for basic SRQs. Keep refusing XRC and
+  tag-matching SRQs, and WQs.
+
+## Draining and the unbound-buffer window
+
+An SRQ's receive WQEs are only consumed by incoming packets, and the
+RX fence stops those. Unlike a send queue, there is no RNR-held state
+to detect: a receive posted at dump is either still in the SRQ's linked
+list (user memory, carried by CRIU) or was consumed and has a CQE.
+
+The limit event is raised when the number of posted receives falls
+below `lwm`, and firmware then disarms it (`lwm` becomes 0). An event
+raised between LOAD and adoption is dropped with the warning above, so
+a process waiting for it is not woken. This is the same edge case as
+early CQ completion events, and is out of scope for v0.
+
+## Open questions
+
+1. **Does LOAD carry the RMP's state?** The state, `lwm`, and the WQE
+   counters must read the same after LOAD as before SAVE. This is the
+   central unknown.
+2. **Does the firmware uid matter?** Adopted CQs and QPs take the
+   destination context's `devx_uid`, which differs from the source's.
+   MODIFY_RMP (setting a limit) and DESTROY_RMP pass `srq->uid`, so it
+   needs checking whether firmware accepts them on an adopted RMP, or
+   whether the adopt should use uid 0.
+3. **Is it safe to destroy an adopted RMP?** CQ and PD teardown on a
+   restored VF needed special handling for objects firmware had already
+   reclaimed (`design/teardown_reclaim_hang.md`). SRQ destroy may need
+   the same.
+4. **Should RESTORE_QP check the QP's SRQ?** Comparing the QP's
+   firmware context against the restored SRQ costs a QUERY_QP per QP.
+   Trusting the image is cheaper. CRIU builds the handles from one dump
+   anyway.
+5. **Can a new SRQ be created after restore?** `mlx5_ib_create_srq()`
+   first runs `mlx5_ib_dev_res_cq_init()`, and nobody has tried that on
+   a restored VF.
+6. **Is rxe's mid-message state complete?** Reinstating
+   `resp.srq_wqe` also relies on the responder state that QUERY_QP
+   already carries (`resp_psn`, `resp_opcode`) to continue the message.
+   QUERY_QP does not carry the responder's progress within the target
+   buffer (`resp.va`, `resp.offset`, `resp.length`, the MR). The same
+   gap exists today for a QP with its own receive queue. Whether those
+   are carried, or the restored responder NAKs and the sender
+   retransmits the message, has to be settled for both cases.
+
+## Validation plan
+
+Firmware state on the destination can only be read once something has
+adopted the SRQ. A new context's DEVX QUERY_RMP carries that context's
+own uid, not the source's, and mlx5 debugfs does not cover SRQs. So the
+harness comes in two steps.
+
+1. **`srq_state_probe` (no migration).** In one context, create an SRQ
+   and an RC self-loop QP on it. Check that VFMIG_QUERY_SRQ's blob
+   matches the create, and that posting receives moves the reported
+   counters. Arm a limit with `ibv_modify_srq(IBV_SRQ_LIMIT)`, consume
+   receives until the limit event fires, and check that `lwm` reads 0
+   afterwards. This pins down the semantics that question 1 has to
+   preserve. It runs on a PF or a VF without vfmig tracking for the
+   semantics checks.
+2. **`srq_save_load.sh` (with RESTORE_SRQ).** A holder process keeps
+   three SRQs: A, armed with a limit; B, whose limit has fired; and C,
+   never armed. Each has receives posted and an RC QP attached. Record
+   each SRQ's `RESP_FW_STATE` and the QP's state on the source, run
+   CRIU dump and restore across VFs, and compare after restore and
+   before any traffic. Then check that one SEND to each QP completes
+   on the restored receive WQE, and that A's limit event fires. This
+   answers questions 1 and 2. A final destroy of every object answers
+   question 3.
+3. **rxe.** On rxe the state is all in the kernel, so the first step
+   folds into `event_files_probe`'s restore-mode context, as phase 2
+   did. That context needs no VF and no root. Restore an SRQ from a
+   QUERY_SRQ image with receives posted and a limit set, and check
+   `ibv_query_srq()`, that `ibv_post_srq_recv()` continues from the
+   restored producer, and that a SEND consumes the oldest restored
+   receive. A CRIU dump and restore of the same holder then covers the
+   ring remap. For question 6, freeze a QP between two packets of a
+   multi-packet SEND, using a sender held by a small MTU and a frozen
+   QP pair, and check after restore that the receive completes once
+   with the whole payload.
+
+Functional only; no timing.
