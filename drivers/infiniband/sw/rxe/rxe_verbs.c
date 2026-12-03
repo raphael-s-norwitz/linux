@@ -1584,7 +1584,6 @@ static int rxe_restore_cq(struct ib_cq *ibcq, u32 target_handle,
 	 * Cold-path, dynamic-debug gated: log the geometry, whether a source
 	 * pgoff was plumbed (0 => the mmap cannot alias the source page) and
 	 * the seeded cursors (read in the ring's own TO_CLIENT direction).
->>>>>>> e5eeca7a5610 (RDMA/rxe: seed the in-flight CQ ring on RESTORE_CQ)
 	 */
 	rxe_dbg_cq(cq,
 		   "restore cq: cqe=%d forced_vm_pgoff=0x%llx image_bytes=%u q(prod=%u cons=%u)\n",
