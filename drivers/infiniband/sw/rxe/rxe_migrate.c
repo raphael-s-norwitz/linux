@@ -9,7 +9,7 @@
  *
  * The object carries FREEZE_DATAPATH and FREEZE_CONTEXT plus the
  * dump-side query verbs QUERY_QP and QUERY_CQ, the counterparts to
- * UVERBS_METHOD_RESTORE_QP / RESTORE_CQ. FREEZE_DATAPATH parks one QP;
+ * UVERBS_METHOD_RESTORE_QP / RESTORE_CQ, and QUERY_SRQ. FREEZE_DATAPATH parks one QP;
  * FREEZE_CONTEXT parks every user QP owned by the calling uverbs fd.
  */
 
@@ -396,6 +396,65 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_CQ)(
 				   cq->queue, blob.producer, blob.consumer);
 }
 
+/*
+ * QUERY_SRQ: a basic user SRQ's ring offset, size, limit and cursors, and
+ * optionally the receives posted but not yet consumed. The responder
+ * consumes WQEs and clears the limit under consumer_lock, so the snapshot
+ * is taken under it; the producer is the dumpee's, which is stopped. An
+ * SRQ-fed QP's responder may also hold a copy of one consumed WQE for a
+ * message still arriving; that copy belongs to the QP, not the SRQ.
+ */
+static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_SRQ)(
+	struct uverbs_attr_bundle *attrs)
+{
+	struct rxe_restore_srq_req blob = {};
+	struct ib_srq *ibsrq;
+	struct rxe_queue *q;
+	struct rxe_srq *srq;
+	u64 user_handle;
+	int err;
+
+	ibsrq = uverbs_attr_get_obj(attrs, RXE_IB_ATTR_QUERY_SRQ_HANDLE);
+	if (IS_ERR(ibsrq))
+		return PTR_ERR(ibsrq);
+	if (ibsrq->srq_type != IB_SRQT_BASIC)
+		return -EOPNOTSUPP;
+
+	srq = to_rsrq(ibsrq);
+	q = srq->rq.queue;
+	if (!q || !q->ip || !ibsrq->uobject)
+		return -ENXIO;
+	if (srq->error)
+		return -EIO;
+
+	blob.vm_pgoff = q->ip->info.offset;
+	blob.max_wr = srq->rq.max_wr;
+	blob.max_sge = srq->rq.max_sge;
+
+	spin_lock_irq(&srq->rq.consumer_lock);
+	blob.limit = srq->limit;
+	blob.producer = queue_get_producer(q, q->type);
+	blob.consumer = queue_get_consumer(q, q->type);
+	spin_unlock_irq(&srq->rq.consumer_lock);
+
+	blob.wqe_image_bytes = ((blob.producer - blob.consumer) & q->index_mask)
+			       << q->log2_elem_size;
+
+	err = uverbs_copy_to(attrs, RXE_IB_ATTR_QUERY_SRQ_RESP_BLOB,
+			     &blob, sizeof(blob));
+	if (err)
+		return err;
+
+	user_handle = ib_srq_user_handle(ibsrq);
+	err = uverbs_copy_to(attrs, RXE_IB_ATTR_QUERY_SRQ_RESP_USER_HANDLE,
+			     &user_handle, sizeof(user_handle));
+	if (err)
+		return err;
+
+	return rxe_query_emit_ring(attrs, RXE_IB_ATTR_QUERY_SRQ_RESP_WQE_IMAGE,
+				   q, blob.producer, blob.consumer);
+}
+
 DECLARE_UVERBS_NAMED_METHOD(
 	RXE_IB_METHOD_FREEZE_DATAPATH,
 	UVERBS_ATTR_IDR(RXE_IB_ATTR_FREEZE_DATAPATH_QP_HANDLE,
@@ -447,12 +506,29 @@ DECLARE_UVERBS_NAMED_METHOD(
 			    UVERBS_ATTR_MIN_SIZE(0),
 			    UA_OPTIONAL));
 
+DECLARE_UVERBS_NAMED_METHOD(
+	RXE_IB_METHOD_QUERY_SRQ,
+	UVERBS_ATTR_IDR(RXE_IB_ATTR_QUERY_SRQ_HANDLE,
+			UVERBS_OBJECT_SRQ,
+			UVERBS_ACCESS_READ,
+			UA_MANDATORY),
+	UVERBS_ATTR_PTR_OUT(RXE_IB_ATTR_QUERY_SRQ_RESP_BLOB,
+			    UVERBS_ATTR_TYPE(struct rxe_restore_srq_req),
+			    UA_MANDATORY),
+	UVERBS_ATTR_PTR_OUT(RXE_IB_ATTR_QUERY_SRQ_RESP_USER_HANDLE,
+			    UVERBS_ATTR_TYPE(u64),
+			    UA_MANDATORY),
+	UVERBS_ATTR_PTR_OUT(RXE_IB_ATTR_QUERY_SRQ_RESP_WQE_IMAGE,
+			    UVERBS_ATTR_MIN_SIZE(0),
+			    UA_OPTIONAL));
+
 DECLARE_UVERBS_GLOBAL_METHODS(
 	RXE_IB_OBJECT_MIGRATE,
 	&UVERBS_METHOD(RXE_IB_METHOD_FREEZE_DATAPATH),
 	&UVERBS_METHOD(RXE_IB_METHOD_QUERY_QP),
 	&UVERBS_METHOD(RXE_IB_METHOD_QUERY_CQ),
-	&UVERBS_METHOD(RXE_IB_METHOD_FREEZE_CONTEXT));
+	&UVERBS_METHOD(RXE_IB_METHOD_FREEZE_CONTEXT),
+	&UVERBS_METHOD(RXE_IB_METHOD_QUERY_SRQ));
 
 const struct uapi_definition rxe_migrate_defs[] = {
 	UAPI_DEF_CHAIN_OBJ_TREE_NAMED(RXE_IB_OBJECT_MIGRATE),

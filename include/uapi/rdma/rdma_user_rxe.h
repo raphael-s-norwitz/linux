@@ -438,6 +438,34 @@ struct rxe_modify_srq_cmd {
 	__aligned_u64 mmap_info_addr;
 };
 
+/*
+ * Payload of RXE_IB_ATTR_QUERY_SRQ_RESP_BLOB (RXE_IB_METHOD_QUERY_SRQ),
+ * and the UHW a basic SRQ's restore takes.
+ *
+ *   @vm_pgoff  the SRQ ring's mmap byte offset
+ *              (srq->rq.queue->ip->info.offset).
+ *   @max_wr    the ring's usable entries (one less than its slots).
+ *   @max_sge   scatter entries per WQE.
+ *   @limit     srq->limit: the armed limit, 0 when none is armed. rxe
+ *              clears it when it raises SRQ_LIMIT_REACHED.
+ *   @producer / @consumer  the ring cursors. The ring is
+ *              QUEUE_TYPE_FROM_CLIENT: userspace owns the producer, the
+ *              responder the consumer.
+ *   @wqe_image_bytes  byte length of the [consumer, producer) WQE image,
+ *              0 for an empty SRQ.
+ *
+ * Larger than 8 bytes, like rxe_restore_cq_req.
+ */
+struct rxe_restore_srq_req {
+	__aligned_u64 vm_pgoff;
+	__u32 max_wr;
+	__u32 max_sge;
+	__u32 limit;
+	__u32 producer;
+	__u32 consumer;
+	__u32 wqe_image_bytes;
+};
+
 /* This data structure is stored at the base of work and
  * completion queues shared between user space and kernel space.
  * It contains the producer and consumer indices. Is also
