@@ -4786,6 +4786,31 @@ int mlx5_vfmig_bind_user_qp(struct mlx5_core_dev *vf_dev, u32 qpn,
 EXPORT_SYMBOL(mlx5_vfmig_bind_user_qp);
 
 /*
+ * Destination-side bind for a restored user SRQ's WQE buffer, onto the
+ * VFMIG_HUOBJ_KEY(KIND_SRQ, srqn) placeholder that LOAD installed from
+ * mlx5_vfmig_retag_user_srq()'s source-side entry. Same checks and
+ * errors as mlx5_vfmig_bind_user_qp().
+ */
+int mlx5_vfmig_bind_user_srq(struct mlx5_core_dev *vf_dev, u32 srqn,
+			     struct sg_table *sgt)
+{
+	struct vfmig_iova_domain *dom;
+
+	if (!vf_dev || !sgt)
+		return -EINVAL;
+	if (srqn == 0 || (srqn & ~0xffffffU))
+		return -EINVAL;
+
+	dom = vf_dev->cmd.vfmig_iova_dom;
+	if (!dom)
+		return -ENODEV;
+
+	return vfmig_iova_bind_user_object(dom, VFMIG_HUOBJ_KIND_SRQ,
+					   (u64)srqn, sgt);
+}
+EXPORT_SYMBOL(mlx5_vfmig_bind_user_srq);
+
+/*
  * Public destination-side bind entry point for the doorbell-page umem
  * of the mlx5_ib RESTORE_CQ / RESTORE_QP / RESTORE_SRQ verb bodies.
  * Header docstring lives in include/linux/mlx5/driver.h.

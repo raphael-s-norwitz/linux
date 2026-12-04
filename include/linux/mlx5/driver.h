@@ -1561,6 +1561,26 @@ mlx5_vfmig_bind_user_qp(struct mlx5_core_dev *vf_dev, u32 qpn,
 #endif
 
 /*
+ * Destination-side bind for a freshly-pinned user SRQ WQE-buffer umem,
+ * as mlx5_vfmig_bind_user_qp() for VFMIG_HUOBJ_KEY(SRQ, @srqn). The
+ * mlx5_ib RESTORE_SRQ verb body calls it through mlx5_ib_umem_restore_srq.
+ *
+ * @srqn: FW number of the adopted RMP; 24-bit, non-zero. Same error
+ * contract as mlx5_vfmig_bind_user_qp.
+ */
+#if IS_ENABLED(CONFIG_MLX5_VFMIG)
+int mlx5_vfmig_bind_user_srq(struct mlx5_core_dev *vf_dev, u32 srqn,
+			     struct sg_table *sgt);
+#else
+static inline int
+mlx5_vfmig_bind_user_srq(struct mlx5_core_dev *vf_dev, u32 srqn,
+			 struct sg_table *sgt)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
+/*
  * Destination-side bind for a freshly-pinned user doorbell-page umem in
  * the per-VF vfmig deterministic IOVA domain. The mlx5_ib RESTORE_CQ /
  * RESTORE_QP / RESTORE_SRQ verb bodies call this (via the miss branch of
