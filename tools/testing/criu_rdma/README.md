@@ -160,6 +160,13 @@ builds the helpers that need libibverbs.
   mapping, the query of each restored SRQ against the source's, and the
   events_reported that destroy returns. Runs as a user; needs an rxe
   device with an ACTIVE port.
+- `probes/srq_restore_vf.sh` -- the same on mlx5, across SAVE and LOAD
+  and without CRIU. `probes/srq_restore_vf_holder` creates two basic
+  SRQs on a tracked VF; the script SAVEs it, LOADs another VF and binds
+  it; the holder restores the SRQs there and checks each RMP, from
+  netlink, against the source's, and that MODIFY_SRQ reaches the
+  adopted RMP. Run as root with `PF=`; refuses if the PF already has
+  VFs, and removes them at the end.
 
 Helpers: `probes/vfmig_fence` raises and lifts the RX fence, optionally
 with `eth`. `probes/rc_pair` drives RC QP pairs between two ib devices

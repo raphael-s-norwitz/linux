@@ -10,3 +10,4 @@
 /probes/qp_sq_state_probe
 /probes/srq_state_probe
 /probes/srq_restore_probe
+/probes/srq_restore_vf_holder
