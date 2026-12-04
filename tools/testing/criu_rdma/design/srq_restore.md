@@ -54,6 +54,10 @@ The ABI below is a proposal for review.
   firmware QUERY_RMP with uid 0 and returns the limit (`lwm`) as
   `srq_limit`. It works on any SRQ in `dev->srq_table`, regardless of
   which firmware uid owns the RMP.
+- **Netlink.** `RDMA_NLDEV_CMD_RES_SRQ_GET` lists each SRQ's restrack
+  id, type, PD, uobject handle and owner pid, but not its firmware
+  number or limit. Its raw variant (`_GET_RAW`, CAP_NET_ADMIN) calls the
+  driver's `fill_res_srq_entry_raw`, which mlx5 lacked.
 
 ## What a restore needs
 
@@ -66,25 +70,37 @@ is an `UVERBS_OBJECT_SRQ` IDR attribute with READ access.
 |---|---|
 | `RESP_BLOB` | `struct mlx5_ib_restore_srq_req`, byte-equal to the RESTORE_SRQ UHW tail |
 | `RESP_USER_HANDLE` | `ibsrq->uobject->user_handle` |
-| `RESP_FW_STATE` | from QUERY_RMP: state, `lwm`, `wq.hw_counter`, `wq.sw_counter` |
 
 ```c
 struct mlx5_ib_restore_srq_req {
 	__aligned_u64 buf_addr;	/* source VA of the WQE buffer */
-	__aligned_u64 db_addr;	/* source VA of the doorbell record */
+	__aligned_u64 db_addr;	/* source VA of the doorbell page */
 	__u32	srqn;		/* RMP number to adopt */
 	__u32	wqe_shift;	/* msrq.wqe_shift */
 	__u32	max_wr;		/* msrq.max, a power of two */
 	__u32	max_gs;		/* msrq.max_gs */
 	__u32	flags;		/* MLX5_SRQ_FLAG_*, as at create */
-	__u32	uidx;		/* user index, as at create */
 	__u32	reserved;	/* must be 0 */
-	__u32	reserved2;	/* must be 0 */
 };
 ```
 
-`RESP_FW_STATE` is for the harness and for CRIU's dump log. CRIU does
-not need it for the restore.
+A basic SRQ has no user index (`create_srq_user()` sets one only for
+XRC and tag-matching SRQs), so the blob carries none.
+
+The SRQ's firmware context is not part of the method: CRIU does not
+need it for the restore. The harness and CRIU's dump log read it from
+netlink instead.
+
+### mlx5_ib netlink: raw SRQ entry
+
+`fill_res_srq_entry_raw` returns the SRQ's firmware context, as the
+raw CQ, QP and MR entries do. Those use resource-dump segments, which
+have no RMP segment, so the SRQ entry issues the query command for the
+SRQ's type directly: QUERY_RMP for a basic SRQ (an RMP on ISSI 1 and
+later), QUERY_SRQ on ISSI 0, QUERY_XRC_SRQ or QUERY_XRQ for XRC and
+tag-matching SRQs. The command runs with uid 0, so it reads an adopted
+RMP whatever its uid, and its output is the PRM context
+(`struct mlx5_ifc_rmpc_bits` for an RMP) as firmware returns it.
 
 ### Core: UVERBS_METHOD_RESTORE_SRQ
 
@@ -239,7 +255,8 @@ to detect: a receive posted at dump is either still in the SRQ's linked
 list (user memory, carried by CRIU) or was consumed and has a CQE.
 
 The limit event is raised when the number of posted receives falls
-below `lwm`, and firmware then disarms it (`lwm` becomes 0). An event
+below `lwm`, and firmware then disarms it (`lwm` becomes 0, checked on
+ConnectX-7 by `srq_state_probe`). An event
 raised between LOAD and adoption is dropped with the warning above, so
 a process waiting for it is not woken. This is the same edge case as
 early CQ completion events, and is out of scope for v0.
@@ -278,26 +295,42 @@ early CQ completion events, and is out of scope for v0.
 
 Firmware state on the destination can only be read once something has
 adopted the SRQ. A new context's DEVX QUERY_RMP carries that context's
-own uid, not the source's, and mlx5 debugfs does not cover SRQs. So the
-harness comes in two steps.
+own uid, not the source's, and mlx5 debugfs does not cover SRQs. The
+netlink raw entry reads an adopted SRQ, as root. So the harness comes
+in two steps.
 
 1. **`srq_state_probe` (no migration).** In one context, create an SRQ
-   and an RC self-loop QP on it. Check that VFMIG_QUERY_SRQ's blob
-   matches the create, and that posting receives moves the reported
-   counters. Arm a limit with `ibv_modify_srq(IBV_SRQ_LIMIT)`, consume
-   receives until the limit event fires, and check that `lwm` reads 0
-   afterwards. This pins down the semantics that question 1 has to
-   preserve. It runs on a PF or a VF without vfmig tracking for the
-   semantics checks.
+   and an RC self-loop QP on it. Check VFMIG_QUERY_SRQ's blob against
+   mlx5dv. Arm a limit with `ibv_modify_srq(IBV_SRQ_LIMIT)`, consume
+   receives until the limit event fires, and check the limit before
+   and after. It runs on a PF, with no vfmig tracking. As root it also
+   reads the RMP from the netlink raw entry, checks its state,
+   geometry and PD, and takes the limit from `lwm`. As a user it skips
+   those checks and reads the limit through `ibv_query_srq()`.
+
+   Result on ConnectX-7 (PF, 2026-12-04): PASS. An armed limit reads
+   `lwm` 4. Firmware clears `lwm` to 0 when it raises
+   SRQ_LIMIT_REACHED, and a refill leaves it at 0, so a fired limit
+   reads like one never set. The RMP's `wq.hw_counter` and
+   `wq.sw_counter` read 0 in every state, even with receives posted and
+   consumed: a basic SRQ's progress is in its doorbell record, in user
+   memory, so the only firmware state to compare across LOAD is the
+   state, `lwm`, PD and geometry. (This run read the same QUERY_RMP
+   fields through a development version of VFMIG_QUERY_SRQ, before
+   they moved to netlink.)
 2. **`srq_save_load.sh` (with RESTORE_SRQ).** A holder process keeps
    three SRQs: A, armed with a limit; B, whose limit has fired; and C,
-   never armed. Each has receives posted and an RC QP attached. Record
-   each SRQ's `RESP_FW_STATE` and the QP's state on the source, run
-   CRIU dump and restore across VFs, and compare after restore and
-   before any traffic. Then check that one SEND to each QP completes
-   on the restored receive WQE, and that A's limit event fires. This
-   answers questions 1 and 2. A final destroy of every object answers
-   question 3.
+   never armed. B and C read the same in firmware. B is there to check
+   that its consumed event is not raised again. Each SRQ has receives
+   posted, with increasing `wr_id`s, and an RC QP attached. Record each
+   SRQ's raw netlink entry on the source, run CRIU dump and restore across
+   VFs, and compare after restore and before any traffic. Then send to
+   each QP until A's limit fires, and check that the receives complete
+   in `wr_id` order from the first one not consumed before the dump.
+   Firmware counters cannot show the SRQ's progress, so this order is
+   the check that the doorbell record and the WQE list came across.
+   B and C must raise no event. This answers questions 1 and 2. A final
+   destroy of every object answers question 3.
 3. **rxe.** On rxe the state is all in the kernel, so the first step
    folds into `event_files_probe`'s restore-mode context, as phase 2
    did. That context needs no VF and no root. Restore an SRQ from a
