@@ -43,7 +43,8 @@ err1:
 
 int rxe_srq_from_init(struct rxe_dev *rxe, struct rxe_srq *srq,
 		      struct ib_srq_init_attr *init, struct ib_udata *udata,
-		      struct rxe_create_srq_resp __user *uresp)
+		      struct rxe_create_srq_resp __user *uresp,
+		      u64 forced_vm_pgoff)
 {
 	struct rxe_queue *q;
 	int wqe_size;
@@ -71,7 +72,7 @@ int rxe_srq_from_init(struct rxe_dev *rxe, struct rxe_srq *srq,
 	}
 
 	err = do_mmap_info(rxe, uresp ? &uresp->mi : NULL, udata, q->buf,
-			   q->buf_size, &q->ip, 0);
+			   q->buf_size, &q->ip, forced_vm_pgoff);
 	if (err) {
 		rxe_dbg_srq(srq, "Unable to init mmap info for caller\n");
 		goto err_free;

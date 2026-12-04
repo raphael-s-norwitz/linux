@@ -467,7 +467,7 @@ static int rxe_create_srq(struct ib_srq *ibsrq, struct ib_srq_init_attr *init,
 	rxe_get(pd);
 	srq->pd = pd;
 
-	err = rxe_srq_from_init(rxe, srq, init, udata, uresp);
+	err = rxe_srq_from_init(rxe, srq, init, udata, uresp, 0);
 	if (err) {
 		rxe_dbg_srq(srq, "create srq failed, err = %d\n", err);
 		goto err_cleanup;
@@ -1603,6 +1603,104 @@ err_out:
 	return err;
 }
 
+/*
+ * CRIU restore of a basic user SRQ. The UHW is the struct
+ * rxe_restore_srq_req that RXE_IB_METHOD_QUERY_SRQ emitted, followed by its
+ * wqe_image_bytes of WQE image. CRIU remaps the SRQ ring rather than
+ * writing it back, so build the ring again at the source's mmap offset,
+ * write the receives still posted back to their slots and seed the
+ * cursors. The limit is core's, the source's srq->limit at dump. The SRQ
+ * number is a new pool index, which only XRC would expose.
+ */
+static int rxe_restore_srq(struct ib_srq *ibsrq, u32 target_handle,
+			   struct ib_srq_init_attr *init,
+			   struct ib_udata *udata)
+{
+	struct rxe_dev *rxe = to_rdev(ibsrq->device);
+	struct rxe_pd *pd = to_rpd(ibsrq->pd);
+	struct rxe_srq *srq = to_rsrq(ibsrq);
+	struct rxe_restore_srq_req req = {};
+	const size_t hdr = sizeof(req);
+	void *buf = NULL;
+	int err, cleanup_err;
+
+	if (init->srq_type != IB_SRQT_BASIC)
+		return -EOPNOTSUPP;
+	if (udata->outlen < sizeof(struct rxe_create_srq_resp) ||
+	    udata->inlen < hdr)
+		return -EINVAL;
+	err = ib_copy_from_udata(&req, udata, hdr);
+	if (err)
+		return err;
+	if (udata->inlen != hdr + req.wqe_image_bytes)
+		return -EINVAL;
+	if (req.max_wr != init->attr.max_wr ||
+	    req.max_sge != init->attr.max_sge ||
+	    req.limit != init->attr.srq_limit)
+		return -EINVAL;
+
+	err = rxe_srq_chk_init(rxe, init);
+	if (err)
+		return err;
+
+	if (req.wqe_image_bytes) {
+		buf = kvmalloc(udata->inlen, GFP_KERNEL);
+		if (!buf)
+			return -ENOMEM;
+		err = ib_copy_from_udata(buf, udata, udata->inlen);
+		if (err)
+			goto err_free;
+	}
+
+	(void)target_handle;
+
+	err = rxe_add_to_pool(&rxe->srq_pool, srq);
+	if (err)
+		goto err_free;
+	rxe_get(pd);
+	srq->pd = pd;
+
+	err = rxe_srq_from_init(rxe, srq, init, udata, udata->outbuf,
+				req.vm_pgoff);
+	if (err)
+		goto err_cleanup;
+
+	/* rxe_queue_init() rounds up; a source ring always comes back whole. */
+	if (init->attr.max_wr != req.max_wr ||
+	    req.producer > srq->rq.queue->index_mask ||
+	    req.consumer > srq->rq.queue->index_mask) {
+		err = -EINVAL;
+		goto err_cleanup;
+	}
+	if (buf) {
+		err = queue_inflight_restore(srq->rq.queue, req.producer,
+					     req.consumer, buf + hdr,
+					     req.wqe_image_bytes);
+		if (err)
+			goto err_cleanup;
+	} else if (req.producer != req.consumer) {
+		err = -EINVAL;
+		goto err_cleanup;
+	}
+	queue_seed_from_client(srq->rq.queue, req.producer, req.consumer);
+	kvfree(buf);
+
+	rxe_dbg_srq(srq,
+		    "restored: max_wr %u max_sge %u limit %u pgoff 0x%llx prod %u cons %u\n",
+		    req.max_wr, req.max_sge, req.limit,
+		    (unsigned long long)req.vm_pgoff, req.producer,
+		    req.consumer);
+	return 0;
+
+err_cleanup:
+	cleanup_err = rxe_cleanup(srq);
+	if (cleanup_err)
+		rxe_err_srq(srq, "cleanup failed, err = %d\n", cleanup_err);
+err_free:
+	kvfree(buf);
+	return err;
+}
+
 static int rxe_resize_cq(struct ib_cq *ibcq, unsigned int cqe,
 			 struct ib_udata *udata)
 {
@@ -2123,6 +2221,7 @@ static const struct ib_device_ops rxe_dev_ops = {
 	.restore_mr = rxe_restore_mr,
 	.restore_pd = rxe_restore_pd,
 	.restore_qp = rxe_restore_qp,
+	.restore_srq = rxe_restore_srq,
 	.ucontext_is_restore_mode = rxe_ucontext_is_restore_mode,
 
 	INIT_RDMA_OBJ_SIZE(ib_ah, rxe_ah, ibah),

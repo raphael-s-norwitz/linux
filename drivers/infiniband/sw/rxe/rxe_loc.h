@@ -173,7 +173,8 @@ void rnr_nak_timer(struct timer_list *t);
 int rxe_srq_chk_init(struct rxe_dev *rxe, struct ib_srq_init_attr *init);
 int rxe_srq_from_init(struct rxe_dev *rxe, struct rxe_srq *srq,
 		      struct ib_srq_init_attr *init, struct ib_udata *udata,
-		      struct rxe_create_srq_resp __user *uresp);
+		      struct rxe_create_srq_resp __user *uresp,
+		      u64 forced_vm_pgoff);
 int rxe_srq_chk_attr(struct rxe_dev *rxe, struct rxe_srq *srq,
 		     struct ib_srq_attr *attr, enum ib_srq_attr_mask mask);
 int rxe_srq_from_attr(struct rxe_dev *rxe, struct rxe_srq *srq,
