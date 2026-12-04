@@ -308,8 +308,9 @@ early CQ completion events, and is out of scope for v0.
 Firmware state on the destination can only be read once something has
 adopted the SRQ. A new context's DEVX QUERY_RMP carries that context's
 own uid, not the source's, and mlx5 debugfs does not cover SRQs. The
-netlink raw entry reads an adopted SRQ, as root. So the harness comes
-in two steps.
+netlink raw entry reads an adopted SRQ, as root. So the harness first
+checks the dump side with no migration, then RESTORE_SRQ without CRIU,
+then a CRIU migration.
 
 1. **`srq_state_probe` (no migration).** In one context, create an SRQ
    and an RC self-loop QP on it. Check VFMIG_QUERY_SRQ's blob against
@@ -337,7 +338,32 @@ in two steps.
    posted: after 5 of 8 are consumed the consumer has moved by 5 and the
    image holds `wr_id`s 5..7, and after the refill it holds 5..7 then
    0..7, oldest first.
-2. **`srq_save_load.sh` (with RESTORE_SRQ).** A holder process keeps
+2. **RESTORE_SRQ without CRIU.** One process creates the SRQs and
+   restores them itself, so the restore runs at the source's addresses
+   without CRIU's memory restore.
+
+   On mlx5, `srq_restore_vf.sh` tracks two VFs and binds the source.
+   `srq_restore_vf_holder` creates a PD and two SRQs there, with no QP:
+   A, 8 receives posted and limit 4 armed; B, empty. It records the
+   ucontext snapshot, the PD and SRQ blobs and each RMP from netlink.
+   The script then SAVEs the source, LOADs the destination and binds
+   it, with no RECYCLE_VF or SET_VF_UUID. The holder opens a
+   restore-mode context there, seeds it as the plugin does, and
+   restores the PD and both SRQs at their source handles. It checks
+   the refusals, the restored blob and user_handle, each RMP against
+   the source's, a QUERY_SRQ and a MODIFY_SRQ (limit 2, read back as
+   `lwm`) through the adopted RMP, and the events_reported that destroy
+   returns. Receives cannot complete until a QP on the SRQ restores,
+   which is the next milestone.
+
+   On rxe, `srq_restore_probe` restores three SRQs into a restore-mode
+   context of the same process: A, whose cursors wrap, with limit 4
+   armed; B, empty; and C, whose limit has fired. It checks the
+   refusals, the restored ring's header and in-flight WQEs against the
+   source's mapping, the query of each restored SRQ against the
+   source's, and the events_reported that destroy returns. It needs no
+   VF and no root.
+3. **`srq_save_load.sh` (with RESTORE_SRQ).** A holder process keeps
    three SRQs: A, armed with a limit; B, whose limit has fired; and C,
    never armed. B and C read the same in firmware. B is there to check
    that its consumed event is not raised again. Each SRQ has receives
@@ -350,14 +376,10 @@ in two steps.
    the check that the doorbell record and the WQE list came across.
    B and C must raise no event. This answers questions 1 and 2. A final
    destroy of every object answers question 3.
-3. **rxe.** On rxe the state is all in the kernel, so the first step
-   folds into `event_files_probe`'s restore-mode context, as phase 2
-   did. That context needs no VF and no root. Restore an SRQ from a
-   QUERY_SRQ image with receives posted and a limit set, and check
-   `ibv_query_srq()`, that `ibv_post_srq_recv()` continues from the
-   restored producer, and that a SEND consumes the oldest restored
-   receive. A CRIU dump and restore of the same holder then covers the
-   ring remap. For question 6, freeze a QP between two packets of a
+4. **rxe with CRIU.** Once a QP on an SRQ restores, check that
+   `ibv_post_srq_recv()` continues from the restored producer and that
+   a SEND consumes the oldest restored receive. A CRIU dump and
+   restore of the holder then covers the ring remap. For question 6, freeze a QP between two packets of a
    multi-packet SEND, using a sender held by a small MTU and a frozen
    QP pair, and check after restore that the receive completes once
    with the whole payload.
