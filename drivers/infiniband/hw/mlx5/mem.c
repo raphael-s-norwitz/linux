@@ -143,6 +143,31 @@ struct ib_umem *mlx5_ib_umem_restore_qp(struct mlx5_ib_dev *dev, u32 qpn,
 }
 
 /*
+ * Destination-side umem bind for a restored user SRQ's WQE buffer, as
+ * mlx5_ib_umem_restore_qp() for the (KIND_SRQ, @srqn) placeholder. Access
+ * is 0 as in create_srq_user(): firmware only reads the WQEs. @size is
+ * the WQE count times the stride, the length create_srq_user() mapped.
+ */
+struct ib_umem *mlx5_ib_umem_restore_srq(struct mlx5_ib_dev *dev, u32 srqn,
+					 unsigned long addr, size_t size)
+{
+	struct ib_umem *umem;
+	int err;
+
+	umem = ib_umem_pin(&dev->ib_dev, addr, size, 0);
+	if (IS_ERR(umem))
+		return umem;
+
+	err = mlx5_vfmig_bind_user_srq(dev->mdev, srqn,
+				       &umem->sgt_append.sgt);
+	if (err) {
+		ib_umem_release(umem);
+		return ERR_PTR(err);
+	}
+	return umem;
+}
+
+/*
  * Fill in a physical address list. ib_umem_num_dma_blocks() entries will be
  * filled in the pas array.
  */

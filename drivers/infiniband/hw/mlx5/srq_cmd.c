@@ -662,6 +662,28 @@ err_destroy_srq_split:
 	return err;
 }
 
+/*
+ * Register a basic SRQ that LOAD_VHCA_STATE brought back in firmware, as
+ * mlx5_cmd_create_srq() does after its create command but with no command:
+ * @srqn is the source's RMP (or ISSI 0 SRQ) number and @uid the destination
+ * context's. Events for @srqn reach srq->event from here on, so the caller
+ * sets it first. -EBUSY if @srqn is already registered.
+ */
+int mlx5_cmd_adopt_srq(struct mlx5_ib_dev *dev, struct mlx5_core_srq *srq,
+		       u32 srqn, u16 uid)
+{
+	if (!srqn || (srqn & ~0xffffffU))
+		return -EINVAL;
+
+	srq->common.res = MLX5_RES_SRQ;
+	srq->srqn = srqn;
+	srq->uid = uid;
+	refcount_set(&srq->common.refcount, 1);
+	init_completion(&srq->common.free);
+
+	return xa_insert_irq(&dev->srq_table.array, srqn, srq, GFP_KERNEL);
+}
+
 int mlx5_cmd_destroy_srq(struct mlx5_ib_dev *dev, struct mlx5_core_srq *srq)
 {
 	struct mlx5_srq_table *table = &dev->srq_table;

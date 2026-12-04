@@ -5663,6 +5663,7 @@ static const struct ib_device_ops mlx5_ib_dev_ops = {
 	.restore_mr = mlx5_ib_restore_mr,
 	.restore_pd = mlx5_ib_restore_pd,
 	.restore_qp = mlx5_ib_restore_qp,
+	.restore_srq = mlx5_ib_restore_srq,
 	.ucontext_is_restore_mode = mlx5_ib_ucontext_is_restore_mode,
 	.ufile_hw_cleanup = mlx5_ib_ufile_hw_cleanup,
 	.umem_place = mlx5_ib_umem_place,

@@ -418,6 +418,103 @@ int mlx5_ib_destroy_srq(struct ib_srq *srq, struct ib_udata *udata)
 	return 0;
 }
 
+/*
+ * Restore a basic user SRQ whose RMP LOAD_VHCA_STATE brought back, from the
+ * struct mlx5_ib_restore_srq_req that VFMIG_QUERY_SRQ emitted on the
+ * source. Firmware keeps the RMP's state, limit and doorbell address, and
+ * the WQE list is in user memory, so no command is issued: this binds the
+ * WQE buffer and doorbell page at the source's IOVAs and registers the RMP
+ * number for events. The limit in @init_attr is what firmware already
+ * holds, so it is not applied.
+ */
+int mlx5_ib_restore_srq(struct ib_srq *ibsrq, u32 target_handle,
+			struct ib_srq_init_attr *init_attr,
+			struct ib_udata *udata)
+{
+	struct mlx5_ib_dev *dev = to_mdev(ibsrq->device);
+	struct mlx5_ib_srq *srq = to_msrq(ibsrq);
+	struct mlx5_ib_restore_srq_req req = {};
+	struct mlx5_ib_ucontext *context;
+	u32 max_sge_sz = MLX5_CAP_GEN(dev->mdev, max_wqe_sz_rq) /
+			 sizeof(struct mlx5_wqe_data_seg);
+	size_t desc_size;
+	int err;
+
+	context = rdma_udata_to_drv_context(udata, struct mlx5_ib_ucontext,
+					    ibucontext);
+	if (!context || !context->vfmig_restore_mode)
+		return -EPERM;
+	if (ibsrq->srq_type != IB_SRQT_BASIC)
+		return -EOPNOTSUPP;
+
+	if (udata->inlen < sizeof(req) || udata->outlen)
+		return -EINVAL;
+	err = ib_copy_from_udata(&req, udata, sizeof(req));
+	if (err)
+		return err;
+	if (req.reserved || (req.flags & ~MLX5_SRQ_FLAG_SIGNATURE))
+		return -EINVAL;
+	if (!req.srqn || (req.srqn & ~0xffffffU) || !req.buf_addr ||
+	    !req.db_addr)
+		return -EINVAL;
+
+	/* The geometry mlx5_ib_create_srq() derives from max_wr and max_sge. */
+	if (req.max_wr < 2 || !is_power_of_2(req.max_wr) ||
+	    req.max_wr > 1U << MLX5_CAP_GEN(dev->mdev, log_max_srq_sz))
+		return -EINVAL;
+	if (!req.max_gs || req.max_gs > max_sge_sz)
+		return -EINVAL;
+	desc_size = sizeof(struct mlx5_wqe_srq_next_seg) +
+		    req.max_gs * sizeof(struct mlx5_wqe_data_seg);
+	desc_size = max_t(size_t, 32, roundup_pow_of_two(desc_size));
+	if (req.wqe_shift != ilog2(desc_size))
+		return -EINVAL;
+	if (init_attr->attr.max_wr != req.max_wr - 1 ||
+	    init_attr->attr.max_sge != req.max_gs)
+		return -EINVAL;
+
+	(void)target_handle;
+
+	mutex_init(&srq->mutex);
+	spin_lock_init(&srq->lock);
+	srq->msrq.max = req.max_wr;
+	srq->msrq.max_gs = req.max_gs;
+	srq->msrq.max_avail_gather =
+		(desc_size - sizeof(struct mlx5_wqe_srq_next_seg)) /
+		sizeof(struct mlx5_wqe_data_seg);
+	srq->msrq.wqe_shift = req.wqe_shift;
+	srq->wq_sig = !!(req.flags & MLX5_SRQ_FLAG_SIGNATURE);
+
+	srq->umem = mlx5_ib_umem_restore_srq(dev, req.srqn, req.buf_addr,
+					     (size_t)req.max_wr << req.wqe_shift);
+	if (IS_ERR(srq->umem))
+		return PTR_ERR(srq->umem);
+
+	err = mlx5_ib_db_map_user_restore(context, req.db_addr, &srq->db);
+	if (err)
+		goto err_umem;
+
+	srq->msrq.event = mlx5_ib_srq_event;
+	err = mlx5_cmd_adopt_srq(dev, &srq->msrq, req.srqn,
+				 to_mpd(ibsrq->pd)->uid);
+	if (err)
+		goto err_db;
+	srq->ibsrq.ext.xrc.srq_num = req.srqn;
+
+	init_attr->attr.max_wr = srq->msrq.max - 1;
+	init_attr->attr.max_sge = srq->msrq.max_gs;
+	mlx5_ib_dbg(dev, "vfmig: restored SRQ 0x%x max_wr %d max_gs %zu uid %u\n",
+		    req.srqn, srq->msrq.max, srq->msrq.max_gs, srq->msrq.uid);
+	return 0;
+
+err_db:
+	mlx5_ib_db_unmap_user(context, &srq->db);
+err_umem:
+	ib_umem_release(srq->umem);
+	srq->umem = NULL;
+	return err;
+}
+
 void mlx5_ib_free_srq_wqe(struct mlx5_ib_srq *srq, int wqe_index)
 {
 	struct mlx5_wqe_srq_next_seg *next;
