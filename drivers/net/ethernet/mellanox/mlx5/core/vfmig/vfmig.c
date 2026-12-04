@@ -79,7 +79,7 @@ struct vfmig_wire_header {
  * VF's SAVE stream. A tracked source's blob is:
  *
  *   [STREAM_HEADER]  1x  { magic, version, num_pages, manifest_crc32,
- *                          num_user_pages, iova_bits, reserved }
+ *                          num_user_pages, iova_bits, issi }
  *   [HOST_PAGE]      Nx  one per deterministic-IOVA registry entry, in
  *                        IOVA-ascending order, carrying page contents
  *   [HOST_USER_PAGE] Mx  one per retagged external (USER_PAGE) entry,
@@ -127,7 +127,7 @@ struct vfmig_stream_header {
 	__le32 manifest_crc32;
 	__le32 num_user_pages;
 	__le32 iova_bits;	/* source's SET_TRACKED window */
-	__le32 reserved;	/* 0 */
+	__le32 issi;		/* source's mdev->issi, 0 if it was unbound */
 };
 
 struct vfmig_host_page_record {
@@ -177,6 +177,7 @@ struct vfmig_host_kobj_record {
 struct mlx5_vfmig_vf_load {
 	u32 vf_id;
 	u16 vhca_id;
+	u16 issi;		/* the source's, for the restored probe */
 	u32 pdn;
 	bool pd_allocated;
 	u32 *mkey_in;		/* alloc_mkey_in() buffer; NULL if no MKEY */
@@ -455,6 +456,35 @@ static u8 vfmig_vf_state(struct mlx5_vfmig_pf *vfmig, u32 vf_id)
 out_put:
 	pci_dev_put(vf_pdev);
 	return state;
+}
+
+/*
+ * The ISSI VF @vf_id's mlx5_core set, which SAVE carries so a restored VF
+ * can skip SET_ISSI. A VF not bound to mlx5_core is at firmware's default,
+ * ISSI 0. -EBUSY if a probe or remove holds the VF's device_lock.
+ */
+static int vfmig_vf_issi(struct mlx5_vfmig_pf *vfmig, u32 vf_id, u16 *issi)
+{
+	struct pci_dev *pf_pdev = vfmig->pf_mdev->pdev;
+	struct mlx5_core_dev *vf_mdev;
+	struct pci_dev *vf_pdev;
+
+	vf_pdev = vfmig_get_vf_pdev(pf_pdev, vf_id);
+	if (!vf_pdev)
+		return -ENODEV;
+	if (!device_trylock(&vf_pdev->dev)) {
+		pci_dev_put(vf_pdev);
+		return -EBUSY;
+	}
+	*issi = 0;
+	if (vf_pdev->dev.driver && vf_pdev->dev.driver == pf_pdev->dev.driver) {
+		vf_mdev = pci_get_drvdata(vf_pdev);
+		if (vf_mdev)
+			*issi = vf_mdev->issi;
+	}
+	device_unlock(&vf_pdev->dev);
+	pci_dev_put(vf_pdev);
+	return 0;
 }
 
 static long vfmig_ioc_query_vf(struct mlx5_vfmig_pf *vfmig,
@@ -1636,6 +1666,7 @@ struct mlx5_vfmig_save_ctx {
 	struct mutex io_lock;		/* serializes concurrent read()s */
 	u32 vf_id;
 	u16 vhca_id;
+	u16 issi;			/* the source VF's, for STREAM_HEADER */
 	u32 flags;			/* MLX5_VFMIG_SAVE_FLAG_* */
 
 	/*
@@ -1992,7 +2023,7 @@ static int vfmig_save_build_host_pages_buf(struct mlx5_vfmig_save_ctx *ctx,
 	sh_payload.manifest_crc32 = cpu_to_le32(ec_hup.crc);
 	sh_payload.num_user_pages = cpu_to_le32((u32)sc_hup.count);
 	sh_payload.iova_bits	  = cpu_to_le32(vfmig_iova_domain_dma_bits(dom));
-	sh_payload.reserved	  = 0;
+	sh_payload.issi		  = cpu_to_le32(ctx->issi);
 	memcpy((u8 *)ctx->host_pages_buf + sizeof(sh_hdr),
 	       &sh_payload, sizeof(sh_payload));
 
@@ -2236,7 +2267,7 @@ static long vfmig_ioc_save_vhca_state(struct mlx5_vfmig_pf *vfmig,
 	u64 actual_size = 0;
 	struct file *file;
 	u32 npages;
-	u16 vhca_id;
+	u16 vhca_id, issi;
 	int fd, err;
 
 	if (copy_from_user(&arg, uarg, sizeof(arg)))
@@ -2265,6 +2296,9 @@ static long vfmig_ioc_save_vhca_state(struct mlx5_vfmig_pf *vfmig,
 	err = vfmig_query_vhca_id(pf_mdev, arg.vf_id + 1, &vhca_id);
 	if (err)
 		return err;
+	err = vfmig_vf_issi(vfmig, arg.vf_id, &issi);
+	if (err)
+		return err;
 
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
@@ -2274,6 +2308,7 @@ static long vfmig_ioc_save_vhca_state(struct mlx5_vfmig_pf *vfmig,
 	mutex_init(&ctx->io_lock);
 	ctx->vf_id = arg.vf_id;
 	ctx->vhca_id = vhca_id;
+	ctx->issi = issi;
 	ctx->flags = arg.flags;
 
 	/* Claim vf_id atomically vs other SAVE/LOAD sessions. */
@@ -2517,6 +2552,7 @@ struct mlx5_vfmig_load_ctx {
 	struct mutex io_lock;		/* serializes concurrent write()s */
 	u32 vf_id;
 	u16 vhca_id;
+	u16 issi;			/* from STREAM_HEADER, else 0 */
 
 	enum vfmig_load_state state;
 	u8 hdr_buf[sizeof(struct vfmig_wire_header)];
@@ -3005,12 +3041,13 @@ static int vfmig_load_step(struct mlx5_vfmig_load_ctx *ctx,
 				       VFMIG_STREAM_VERSION);
 			return -EOPNOTSUPP;
 		}
-		if (sh.reserved) {
+		if (le32_to_cpu(sh.issi) > 1) {
 			mlx5_core_warn(ctx->vfmig->pf_mdev,
-				       "vfmig: vf %u: stream header reserved word 0x%x != 0\n",
-				       ctx->vf_id, le32_to_cpu(sh.reserved));
+				       "vfmig: vf %u: stream saved at ISSI %u; this kernel knows 0 and 1\n",
+				       ctx->vf_id, le32_to_cpu(sh.issi));
 			return -EPROTO;
 		}
+		ctx->issi = le32_to_cpu(sh.issi);
 		src_bits = le32_to_cpu(sh.iova_bits);
 
 		ctx->hp_expected	= le64_to_cpu(sh.num_pages);
@@ -3543,6 +3580,7 @@ static void vfmig_load_release_resources(struct mlx5_vfmig_load_ctx *ctx)
 
 	load->vf_id = ctx->vf_id;
 	load->vhca_id = ctx->vhca_id;
+	load->issi = ctx->issi;
 	load->pdn = ctx->pdn;
 	load->pd_allocated = ctx->pd_allocated;
 	load->mkey_in = ctx->image_mkey_in;
@@ -3955,7 +3993,9 @@ ATTRIBUTE_GROUPS(mlx5_vfmig_dev);
  * Test-and-clear the restored latch for the VF backed by @vf_dev, and
  * report the vhca_id of any staged LOAD. Called once from the VF's
  * mlx5_function_enable(); a true return tells the probe to skip INIT_HCA
- * (and, if a slot is staged, to call mlx5_vfmig_vf_apply_pending_load()).
+ * and SET_ISSI (and, if a slot is staged, to call
+ * mlx5_vfmig_vf_apply_pending_load()). @vf_dev->issi takes the ISSI the
+ * source had, which the LOAD brings back.
  */
 bool mlx5_vfmig_vf_consume_restored(struct mlx5_core_dev *vf_dev,
 				    u16 *vhca_id_out)
@@ -3985,6 +4025,7 @@ bool mlx5_vfmig_vf_consume_restored(struct mlx5_core_dev *vf_dev,
 		load = vfmig->pending_load[vf_id];
 		if (vhca_id_out)
 			*vhca_id_out = load ? load->vhca_id : 0;
+		vf_dev->issi = load ? load->issi : 0;
 		mutex_unlock(&vfmig->ctxs_lock);
 		restored = true;
 	}
