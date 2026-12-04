@@ -1559,8 +1559,8 @@ static int rxe_restore_cq(struct ib_cq *ibcq, u32 target_handle,
 	 * for a wrapped-but-empty ring); the ring image, when present
 	 * (cqe_image_bytes > 0 and an UHW_IN tail), is blitted first. The user
 	 * CQ ring is QUEUE_TYPE_TO_CLIENT so the seed goes through
-	 * rxe_cq_seed_ring (kernel-owned producer), NOT rxe_qp_seed_ring -- see
-	 * the helper for why reuse would clobber slot 0.
+	 * rxe_cq_seed_ring (kernel-owned producer), NOT queue_seed_from_client
+	 * -- see the helper for why reuse would clobber slot 0.
 	 */
 	if (req.producer > cq->queue->index_mask ||
 	    req.consumer > cq->queue->index_mask) {

@@ -97,9 +97,9 @@ int rxe_cq_post(struct rxe_cq *cq, struct rxe_cqe *cqe, int solicited)
  * indices. The user CQ ring is QUEUE_TYPE_TO_CLIENT, so rxe owns the
  * producer (its private @index copy, mirrored to buf->producer_index) and
  * the client owns the consumer (buf->consumer_index) -- the opposite
- * ownership to the SQ/RQ. This is why rxe_qp_seed_ring() cannot be reused:
- * it sets q->index = consumer (correct for FROM_CLIENT), which here would
- * make the next rxe_cq_post() write at the consumer slot and rewind
+ * ownership to the SQ/RQ. This is why queue_seed_from_client() cannot be
+ * reused: it sets q->index = consumer (correct for FROM_CLIENT), which here
+ * would make the next rxe_cq_post() write at the consumer slot and rewind
  * producer_index, clobbering the restored ring. Indices are masked to slot
  * width to match the wire bookkeeping.
  */

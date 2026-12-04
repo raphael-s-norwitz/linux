@@ -175,6 +175,23 @@ static inline int queue_inflight_restore(struct rxe_queue *q,
 	return 0;
 }
 
+/*
+ * Seed a freshly-created QUEUE_TYPE_FROM_CLIENT ring (a QP's SQ or RQ, an
+ * SRQ) with a restored ring's cursors. The client owns @producer and rxe
+ * owns @consumer, mirrored into the shared page and rxe's private copy.
+ * Indices are masked to slot width to match the wire bookkeeping.
+ */
+static inline void queue_seed_from_client(struct rxe_queue *q, u32 producer,
+					  u32 consumer)
+{
+	producer &= q->index_mask;
+	consumer &= q->index_mask;
+
+	q->buf->producer_index = producer;
+	q->buf->consumer_index = consumer;
+	q->index = consumer;
+}
+
 static inline u32 queue_get_producer(const struct rxe_queue *q,
 				     enum queue_type type)
 {

@@ -478,22 +478,6 @@ err1:
 }
 
 /*
- * Seed a freshly-created ring's cursors to the source-side indices. For
- * the SQ/RQ (QUEUE_TYPE_FROM_CLIENT) the client owns @producer and rxe
- * owns @consumer (mirrored into the shared page and rxe's private copy).
- * Indices are masked to slot width to match the wire bookkeeping.
- */
-static void rxe_qp_seed_ring(struct rxe_queue *q, u32 producer, u32 consumer)
-{
-	producer &= q->index_mask;
-	consumer &= q->index_mask;
-
-	q->buf->producer_index = producer;
-	q->buf->consumer_index = consumer;
-	q->index = consumer;
-}
-
-/*
  * CRIU restore: stamp a freshly-created QP with the captured wire
  * state from the rxe_restore_qp_req UHW and land it directly at its
  * final IBTA state. No ib_modify_qp chain runs -- this is the
@@ -600,10 +584,10 @@ int rxe_qp_restore_wire_state(struct rxe_qp *qp,
 	 * wqe_index base, so producer/consumer/wqe_index stay coherent.
 	 */
 	if (qp->sq.queue)
-		rxe_qp_seed_ring(qp->sq.queue, req->sq_producer,
+		queue_seed_from_client(qp->sq.queue, req->sq_producer,
 				 req->sq_consumer);
 	if (qp->rq.queue && !qp->srq)
-		rxe_qp_seed_ring(qp->rq.queue, req->rq_producer,
+		queue_seed_from_client(qp->rq.queue, req->rq_producer,
 				 req->rq_consumer);
 
 	spin_lock_irqsave(&qp->state_lock, flags);
@@ -638,7 +622,7 @@ int rxe_qp_restore_inflight(struct rxe_qp *qp,
 					     req->sq_image_bytes);
 		if (err)
 			return err;
-		rxe_qp_seed_ring(qp->sq.queue, req->sq_producer,
+		queue_seed_from_client(qp->sq.queue, req->sq_producer,
 				 req->sq_consumer);
 		/*
 		 * Rewind the requester to the unacked tail so it replays the
@@ -657,7 +641,7 @@ int rxe_qp_restore_inflight(struct rxe_qp *qp,
 					     req->rq_image_bytes);
 		if (err)
 			return err;
-		rxe_qp_seed_ring(qp->rq.queue, req->rq_producer,
+		queue_seed_from_client(qp->rq.queue, req->rq_producer,
 				 req->rq_consumer);
 	}
 
