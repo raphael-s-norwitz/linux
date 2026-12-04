@@ -315,9 +315,16 @@ in two steps.
    `wq.sw_counter` read 0 in every state, even with receives posted and
    consumed: a basic SRQ's progress is in its doorbell record, in user
    memory, so the only firmware state to compare across LOAD is the
-   state, `lwm`, PD and geometry. (This run read the same QUERY_RMP
-   fields through a development version of VFMIG_QUERY_SRQ, before
-   they moved to netlink.)
+   state, `lwm`, PD and geometry. The netlink raw entry, as root, reads
+   the RMP RDY in every state, with the PD and geometry matching mlx5dv
+   and the blob, and the same `lwm` as `ibv_query_srq()`.
+
+   Result on rxe (`rxe0` on a veth, as a user, 2026-12-04): PASS. A
+   16-WQE SRQ gets a 32-slot ring (`max_wr` 31) of 64-byte WQEs. The
+   limit behaves as on mlx5. The cursors count the receives still
+   posted: after 5 of 8 are consumed the consumer has moved by 5 and the
+   image holds `wr_id`s 5..7, and after the refill it holds 5..7 then
+   0..7, oldest first.
 2. **`srq_save_load.sh` (with RESTORE_SRQ).** A holder process keeps
    three SRQs: A, armed with a limit; B, whose limit has fired; and C,
    never armed. B and C read the same in firmware. B is there to check
