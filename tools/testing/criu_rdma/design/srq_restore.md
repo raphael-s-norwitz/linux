@@ -117,10 +117,12 @@ restore-mode only and creates the uobject at the image's handle.
 | `EVENT_FD` | the SRQ's async file (required in restore mode, as for CQs and QPs) |
 | `ASYNC_EVENTS_REPORTED` | the counter to start from |
 | UHW | `struct mlx5_ib_restore_srq_req` |
+| `RESP_MAX_WR`, `RESP_MAX_SGE` | out: what the driver installed, as SRQ create returns |
 
 The handler fills in `ib_srq` like `ib_create_srq_user()`: device, PD,
-type, `event_handler`, `srq_context`, and the PD's `usecnt`. Then it
-calls `ops.restore_srq()` and links the uevent to its file.
+type, `event_handler`, and the PD's `usecnt`. Then it calls
+`ops.restore_srq(srq, handle, init_attr, udata)`, with the source's
+attributes in `init_attr->attr`, and links the uevent to its file.
 
 `LIMIT` is the limit as it stood at dump, which is 0 once the limit
 event has fired. Core passes it to the driver in `ib_srq_attr`. mlx5
@@ -134,21 +136,27 @@ This follows `mlx5_ib_restore_cq()`:
 
 1. Validate the UHW: reserved fields zero, `srqn` within 24 bits,
    `max_wr` a power of two within the device caps, `wqe_shift`
-   consistent with `max_gs`.
+   consistent with `max_gs`, and the core `MAX_WR` and `MAX_SGE` equal
+   to `max_wr - 1` and `max_gs`.
 2. Pin the WQE buffer (`ib_umem_pin`) and bind it to the
-   `KIND_SRQ, srqn` placeholder (`mlx5_vfmig_bind_user_srq`, a new
-   wrapper in `mem.c`).
+   `KIND_SRQ, srqn` placeholder (`mlx5_ib_umem_restore_srq()` in
+   `mem.c`, over a new `mlx5_vfmig_bind_user_srq()`).
 3. Bind the doorbell page (`mlx5_ib_db_map_user_restore`).
 4. Adopt the RMP without a firmware command, through a new
    `mlx5_cmd_adopt_srq()` in `srq_cmd.c`. It sets `common.res` to
    `MLX5_RES_SRQ`, `srqn`, `uid` and the refcount and completion, and
-   then does the `xa_store_irq()` into `dev->srq_table.array` that
-   `mlx5_cmd_create_srq()` does after its firmware create.
-5. Set `msrq.event = mlx5_ib_srq_event` and `ext.xrc.srq_num`.
+   then registers the SRQ in `dev->srq_table.array`, as
+   `mlx5_cmd_create_srq()` does after its firmware create, with
+   `xa_insert_irq()` so that an RMP number restored twice is refused.
+   The uid is the restored PD's, which is the destination context's.
+5. Set `msrq.event = mlx5_ib_srq_event` before the adoption, since
+   events reach it as soon as the SRQ is registered, and
+   `ext.xrc.srq_num` after it.
 
-Before the `xa_store_irq()`, `srq_event_notifier()` finds no SRQ and
-drops the event silently. It should warn, as the CQ path ("Async event
-for bogus CQ") and the QP path (`rsc_event_notifier()`) already do.
+Before the registration, `srq_event_notifier()` finds no SRQ and
+dropped the event silently. It now warns ("Async event for bogus
+SRQ"), as the CQ path ("Async event for bogus CQ") and the QP path
+(`rsc_event_notifier()`) already do.
 
 ### mlx5_ib: QPs on an SRQ
 
@@ -204,10 +212,14 @@ The pieces to add:
   error. The cursors are read under `srq->rq.consumer_lock`.
 - **`rxe_restore_srq()`** in `rxe_verbs.c`. It takes
   `struct rxe_restore_srq_req` (the blob above) as UHW, larger than
-  8 bytes as the CQ's is. It adds the SRQ to `srq_pool`, and calls
-  `rxe_srq_from_init()` with the forced offset, which needs a new
-  parameter. Then it writes the image back, seeds the cursors, and
-  sets `srq->limit` from the core `LIMIT`.
+  8 bytes as the CQ's is, followed by the WQE image. The blob's
+  `max_wr`, `max_sge` and `limit` must equal the core attributes. It
+  adds the SRQ to `srq_pool`, and calls `rxe_srq_from_init()` with the
+  forced offset, a new parameter. It checks that the ring came back at
+  the source's size, writes the image back, and seeds the cursors with
+  `queue_seed_from_client()`, the QP rings' seed moved to
+  `rxe_queue.h`. `srq->limit` is the core `LIMIT`. The mmap info goes
+  back in the UHW out buffer, as SRQ create returns it.
 - **Receives in progress.** `get_srq_wqe()` advances the SRQ's
   consumer when the first packet of a message arrives, and keeps the
   WQE only in the QP's copy, `qp->resp.srq_wqe`, until the last
