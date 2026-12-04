@@ -8,3 +8,4 @@
 /probes/event_files_probe
 /probes/cq_early_holder
 /probes/qp_sq_state_probe
+/probes/srq_state_probe

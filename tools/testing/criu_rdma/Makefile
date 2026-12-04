@@ -13,7 +13,7 @@ UAPI	:= ../../../include/uapi/linux/mlx5_vfmig.h
 PROGS	:= tools/mlx5_vfmig probes/vfmig_fence
 VERBS_PROGS := probes/rc_pair probes/umr_release_probe probes/q_counter_room \
 	       probes/cq_arm_holder probes/event_files_probe probes/cq_early_holder \
-	       probes/qp_sq_state_probe
+	       probes/qp_sq_state_probe probes/srq_state_probe
 
 all: $(PROGS)
 
@@ -48,6 +48,13 @@ probes/qp_sq_state_probe: probes/qp_sq_state_probe.c \
 			  ../../../include/uapi/rdma/mlx5_user_ioctl_cmds.h \
 			  ../../../include/uapi/rdma/mlx5-abi.h
 	$(CC) $(CFLAGS) -o $@ $< -libverbs
+
+probes/srq_state_probe: probes/srq_state_probe.c \
+			../../../include/uapi/rdma/mlx5_user_ioctl_cmds.h \
+			../../../include/uapi/rdma/mlx5-abi.h \
+			../../../include/uapi/rdma/rxe_user_ioctl_cmds.h \
+			../../../include/uapi/rdma/rdma_user_rxe.h
+	$(CC) $(CFLAGS) -o $@ $< -lmlx5 -libverbs
 
 clean:
 	rm -f $(PROGS) $(VERBS_PROGS)

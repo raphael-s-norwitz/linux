@@ -144,6 +144,15 @@ builds the helpers that need libibverbs.
 - `probes/qp_sq_state_vf.sh` -- runs `qp_sq_state_probe` on a tracked,
   migratable VF that it creates on `PF=` and removes at the end. Refuses
   if the PF already has VFs.
+- `probes/srq_state_probe <ibdev> <sgid_index>` -- checks a basic
+  SRQ's dump-side query, and that its limit reads as armed, then 0 once
+  self-loop RC SENDs fire it, also after a refill. On mlx5 it checks
+  VFMIG_QUERY_SRQ's blob against mlx5dv; as root (CAP_NET_ADMIN) it
+  also reads the RMP from netlink's raw SRQ entry and checks its
+  state, PD and geometry, and as a user it skips those. On rxe
+  it checks RXE_IB_METHOD_QUERY_SRQ's ring offset, size and cursors,
+  and that the WQE image holds the receives still posted, oldest
+  first. Needs an mlx5 or rxe device with an ACTIVE port.
 
 Helpers: `probes/vfmig_fence` raises and lifts the RX fence, optionally
 with `eth`. `probes/rc_pair` drives RC QP pairs between two ib devices
