@@ -153,6 +153,13 @@ builds the helpers that need libibverbs.
   it checks RXE_IB_METHOD_QUERY_SRQ's ring offset, size and cursors,
   and that the WQE image holds the receives still posted, oldest
   first. Needs an mlx5 or rxe device with an ACTIVE port.
+- `probes/srq_restore_probe <rxe ibdev> <sgid_index>` -- restores
+  three basic SRQs (wrapped and armed, empty, and fired) into an rxe
+  restore-mode context of the same process, without CRIU. It checks
+  RESTORE_SRQ's refusals, the restored ring against the source's
+  mapping, the query of each restored SRQ against the source's, and the
+  events_reported that destroy returns. Runs as a user; needs an rxe
+  device with an ACTIVE port.
 
 Helpers: `probes/vfmig_fence` raises and lifts the RX fence, optionally
 with `eth`. `probes/rc_pair` drives RC QP pairs between two ib devices
