@@ -999,6 +999,63 @@ DECLARE_UVERBS_NAMED_METHOD(
 			    UVERBS_ATTR_TYPE(struct mlx5_ib_vfmig_qp_sq_state),
 			    UA_OPTIONAL));
 
+/*
+ * MLX5_IB_METHOD_VFMIG_QUERY_SRQ -- emit, for the basic user SRQ resolved
+ * through UVERBS_OBJECT_SRQ on the calling fd's ufile, the restore blob and
+ * user_handle. The SRQ's firmware context is on netlink
+ * (RDMA_NLDEV_CMD_RES_SRQ_GET_RAW). The IDR lookup holds
+ * UVERBS_ACCESS_READ on the SRQ for the call.
+ */
+static int UVERBS_HANDLER(MLX5_IB_METHOD_VFMIG_QUERY_SRQ)(struct uverbs_attr_bundle *attrs)
+{
+	struct ib_srq *ibsrq = uverbs_attr_get_obj(attrs,
+		MLX5_IB_ATTR_VFMIG_QUERY_SRQ_HANDLE);
+	struct mlx5_ib_restore_srq_req blob = {};
+	struct mlx5_ib_srq *srq;
+	u64 user_handle;
+	int err;
+
+	if (IS_ERR(ibsrq))
+		return PTR_ERR(ibsrq);
+	if (ibsrq->srq_type != IB_SRQT_BASIC)
+		return -EOPNOTSUPP;
+
+	srq = to_msrq(ibsrq);
+	if (!srq->umem || mlx5_ib_db_user_virt(&srq->db) == 0 ||
+	    !ibsrq->uobject)
+		return -ENXIO;
+
+	blob.buf_addr = srq->umem->address;
+	blob.db_addr = mlx5_ib_db_user_virt(&srq->db);
+	blob.srqn = srq->msrq.srqn;
+	blob.wqe_shift = srq->msrq.wqe_shift;
+	blob.max_wr = srq->msrq.max;
+	blob.max_gs = srq->msrq.max_gs;
+	blob.flags = srq->wq_sig ? MLX5_SRQ_FLAG_SIGNATURE : 0;
+	user_handle = ib_srq_user_handle(ibsrq);
+
+	err = uverbs_copy_to(attrs, MLX5_IB_ATTR_VFMIG_QUERY_SRQ_RESP_BLOB,
+			     &blob, sizeof(blob));
+	if (err)
+		return err;
+	return uverbs_copy_to(attrs,
+			      MLX5_IB_ATTR_VFMIG_QUERY_SRQ_RESP_USER_HANDLE,
+			      &user_handle, sizeof(user_handle));
+}
+
+DECLARE_UVERBS_NAMED_METHOD(
+	MLX5_IB_METHOD_VFMIG_QUERY_SRQ,
+	UVERBS_ATTR_IDR(MLX5_IB_ATTR_VFMIG_QUERY_SRQ_HANDLE,
+			UVERBS_OBJECT_SRQ,
+			UVERBS_ACCESS_READ,
+			UA_MANDATORY),
+	UVERBS_ATTR_PTR_OUT(MLX5_IB_ATTR_VFMIG_QUERY_SRQ_RESP_BLOB,
+			    UVERBS_ATTR_TYPE(struct mlx5_ib_restore_srq_req),
+			    UA_MANDATORY),
+	UVERBS_ATTR_PTR_OUT(MLX5_IB_ATTR_VFMIG_QUERY_SRQ_RESP_USER_HANDLE,
+			    UVERBS_ATTR_TYPE(u64),
+			    UA_MANDATORY));
+
 DECLARE_UVERBS_GLOBAL_METHODS(
 	MLX5_IB_OBJECT_VFMIG,
 	&UVERBS_METHOD(MLX5_IB_METHOD_VFMIG_QUERY_UCONTEXT),
@@ -1007,7 +1064,8 @@ DECLARE_UVERBS_GLOBAL_METHODS(
 	&UVERBS_METHOD(MLX5_IB_METHOD_VFMIG_RESTORE_DYN_UARS),
 	&UVERBS_METHOD(MLX5_IB_METHOD_VFMIG_QUERY_PD),
 	&UVERBS_METHOD(MLX5_IB_METHOD_VFMIG_QUERY_CQ),
-	&UVERBS_METHOD(MLX5_IB_METHOD_VFMIG_QUERY_QP));
+	&UVERBS_METHOD(MLX5_IB_METHOD_VFMIG_QUERY_QP),
+	&UVERBS_METHOD(MLX5_IB_METHOD_VFMIG_QUERY_SRQ));
 
 const struct uapi_definition mlx5_ib_vfmig_defs[] = {
 	UAPI_DEF_CHAIN_OBJ_TREE_NAMED(MLX5_IB_OBJECT_VFMIG),

@@ -435,6 +435,13 @@ enum mlx5_ib_vfmig_methods {
 	 * and kernel-mode QPs reject with -EOPNOTSUPP / -ENXIO.
 	 */
 	MLX5_IB_METHOD_VFMIG_QUERY_QP,
+	/*
+	 * QUERY_SRQ: dump-side query for a basic user SRQ. Emits a struct
+	 * mlx5_ib_restore_srq_req RESP_BLOB and the create user_handle.
+	 * XRC and tag-matching SRQs reject with -EOPNOTSUPP, kernel-mode
+	 * SRQs with -ENXIO.
+	 */
+	MLX5_IB_METHOD_VFMIG_QUERY_SRQ,
 };
 
 /*
@@ -607,6 +614,21 @@ enum mlx5_ib_vfmig_query_qp_attrs {
 	MLX5_IB_ATTR_VFMIG_QUERY_QP_RESP_CREATE_FLAGS,
 	MLX5_IB_ATTR_VFMIG_QUERY_QP_RESP_SQ_PSN,
 	MLX5_IB_ATTR_VFMIG_QUERY_QP_RESP_SQ_STATE,
+};
+
+/*
+ * Attrs for MLX5_IB_METHOD_VFMIG_QUERY_SRQ.
+ *
+ * The HANDLE is resolved via UVERBS_ATTR_IDR(UVERBS_OBJECT_SRQ,
+ * UVERBS_ACCESS_READ): the calling fd's ufile-idr must own this SRQ.
+ *
+ *   RESP_BLOB          struct mlx5_ib_restore_srq_req.
+ *   RESP_USER_HANDLE   __u64, the source's SRQ uobject user_handle.
+ */
+enum mlx5_ib_vfmig_query_srq_attrs {
+	MLX5_IB_ATTR_VFMIG_QUERY_SRQ_HANDLE = (1U << UVERBS_ID_NS_SHIFT),
+	MLX5_IB_ATTR_VFMIG_QUERY_SRQ_RESP_BLOB,
+	MLX5_IB_ATTR_VFMIG_QUERY_SRQ_RESP_USER_HANDLE,
 };
 
 /*

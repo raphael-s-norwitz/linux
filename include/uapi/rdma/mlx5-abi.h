@@ -329,6 +329,38 @@ struct mlx5_ib_restore_qp_req {
 	__u32	reserved2;		/* must be 0 */
 };
 
+/*
+ * mlx5_ib_restore_srq_req -- driver UHW for a basic user SRQ's restore,
+ * emitted byte-equal by MLX5_IB_METHOD_VFMIG_QUERY_SRQ. The SRQ's queue
+ * state (WQE list, limit) rides the firmware RMP context across
+ * LOAD_VHCA_STATE; this carries what the kernel needs around it.
+ *
+ *   buf_addr      source userspace VA of the WQE buffer, for the
+ *                 KIND_SRQ placeholder LOAD installed from the SAVE-side
+ *                 retag.
+ *   db_addr       source userspace VA of the doorbell page, page-aligned
+ *                 like the CQ and QP paths.
+ *   srqn          firmware RMP number to adopt (24 bits).
+ *   wqe_shift     log2 of the WQE stride in bytes (msrq.wqe_shift).
+ *   max_wr        WQE count, a power of two (msrq.max).
+ *   max_gs        scatter entries per WQE asked for at create
+ *                 (msrq.max_gs).
+ *   flags         create-time MLX5_SRQ_FLAG_* bitmask.
+ *
+ * 40 bytes: above the 8-byte inline-UHW threshold, like
+ * mlx5_ib_restore_cq_req.
+ */
+struct mlx5_ib_restore_srq_req {
+	__aligned_u64 buf_addr;
+	__aligned_u64 db_addr;
+	__u32	srqn;
+	__u32	wqe_shift;
+	__u32	max_wr;
+	__u32	max_gs;
+	__u32	flags;
+	__u32	reserved;		/* must be 0 */
+};
+
 struct mlx5_ib_tso_caps {
 	__u32 max_tso; /* Maximum tso payload size in bytes */
 
