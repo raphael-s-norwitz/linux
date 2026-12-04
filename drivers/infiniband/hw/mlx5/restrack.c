@@ -198,12 +198,70 @@ static int fill_res_qp_entry_raw(struct sk_buff *msg, struct ib_qp *ibqp)
 			    ibqp->qp_num);
 }
 
+static int fill_srq_raw(struct sk_buff *msg, struct mlx5_ib_dev *dev,
+			u32 *in, int inlen, int outlen, int ctx_off,
+			int ctx_len)
+{
+	void *out;
+	int err;
+
+	out = kvzalloc(outlen, GFP_KERNEL);
+	if (!out)
+		return -ENOMEM;
+	err = mlx5_cmd_exec(dev->mdev, in, inlen, out, outlen);
+	if (!err)
+		err = nla_put(msg, RDMA_NLDEV_ATTR_RES_RAW, ctx_len, out + ctx_off);
+	kvfree(out);
+	return err;
+}
+
+#define FILL_SRQ_RAW(msg, dev, cmd, op, num_field, num, ctx)		\
+({									\
+	u32 __in[MLX5_ST_SZ_DW(cmd##_in)] = {};				\
+									\
+	MLX5_SET(cmd##_in, __in, opcode, op);				\
+	MLX5_SET(cmd##_in, __in, num_field, num);			\
+	fill_srq_raw(msg, dev, __in, sizeof(__in),			\
+		     MLX5_ST_SZ_BYTES(cmd##_out),			\
+		     MLX5_BYTE_OFF(cmd##_out, ctx),			\
+		     MLX5_FLD_SZ_BYTES(cmd##_out, ctx));		\
+})
+
+/*
+ * The firmware resource dump has no documented-format segment for SRQs,
+ * so issue the SRQ's own query command and return its context: an RMP
+ * context for a basic SRQ, an XRC SRQ or XRQ context for the others, or
+ * the legacy SRQ context on ISSI 0.
+ */
+static int fill_res_srq_entry_raw(struct sk_buff *msg, struct ib_srq *ibsrq)
+{
+	struct mlx5_ib_dev *dev = to_mdev(ibsrq->device);
+	struct mlx5_core_srq *msrq = &to_msrq(ibsrq)->msrq;
+
+	if (!dev->mdev->issi)
+		return FILL_SRQ_RAW(msg, dev, query_srq, MLX5_CMD_OP_QUERY_SRQ,
+				    srqn, msrq->srqn, srq_context_entry);
+	switch (msrq->common.res) {
+	case MLX5_RES_XSRQ:
+		return FILL_SRQ_RAW(msg, dev, query_xrc_srq,
+				    MLX5_CMD_OP_QUERY_XRC_SRQ, xrc_srqn,
+				    msrq->srqn, xrc_srq_context_entry);
+	case MLX5_RES_XRQ:
+		return FILL_SRQ_RAW(msg, dev, query_xrq, MLX5_CMD_OP_QUERY_XRQ,
+				    xrqn, msrq->srqn, xrq_context);
+	default:
+		return FILL_SRQ_RAW(msg, dev, query_rmp, MLX5_CMD_OP_QUERY_RMP,
+				    rmpn, msrq->srqn, rmp_context);
+	}
+}
+
 static const struct ib_device_ops restrack_ops = {
 	.fill_res_cq_entry_raw = fill_res_cq_entry_raw,
 	.fill_res_mr_entry = fill_res_mr_entry,
 	.fill_res_mr_entry_raw = fill_res_mr_entry_raw,
 	.fill_res_qp_entry = fill_res_qp_entry,
 	.fill_res_qp_entry_raw = fill_res_qp_entry_raw,
+	.fill_res_srq_entry_raw = fill_res_srq_entry_raw,
 	.fill_stat_mr_entry = fill_stat_mr_entry,
 };
 
