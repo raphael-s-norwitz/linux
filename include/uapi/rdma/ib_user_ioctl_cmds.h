@@ -112,6 +112,7 @@ enum uverbs_methods_restore {
 	UVERBS_METHOD_CHECKPOINT_QUERY_DEFAULT_ASYNC,
 	UVERBS_METHOD_CHECKPOINT_PEEK_EVENTS,
 	UVERBS_METHOD_RESTORE_EVENTS,
+	UVERBS_METHOD_RESTORE_SRQ,
 };
 
 enum uverbs_attrs_restore_pd {
@@ -447,6 +448,45 @@ enum uverbs_attrs_restore_events {
 	 * with obj_type 0 is a device or port event.
 	 */
 	UVERBS_ATTR_RESTORE_EVENTS_LIST,
+};
+
+/*
+ * UVERBS_METHOD_RESTORE_SRQ -- install an SRQ uobject at the caller-chosen
+ * handle, in restore mode only. Only IB_UVERBS_SRQT_BASIC is accepted;
+ * other types return -EOPNOTSUPP. MAX_WR, MAX_SGE and LIMIT are the
+ * source SRQ's ibv_query_srq() attributes at dump; LIMIT is 0 once a
+ * limit event has fired. A driver whose firmware keeps the armed limit
+ * (mlx5) checks MAX_WR and MAX_SGE against its UHW and ignores LIMIT; one
+ * that keeps it in the kernel (rxe) applies it. Driver state travels in
+ * the UHW.
+ */
+enum uverbs_attrs_restore_srq {
+	/* Mandatory u32 input, the target handle; -EBUSY if taken. */
+	UVERBS_ATTR_RESTORE_SRQ_HANDLE,
+	/* Mandatory IDR reference into UVERBS_OBJECT_PD, already restored. */
+	UVERBS_ATTR_RESTORE_SRQ_PD_HANDLE,
+	/* Mandatory enum ib_uverbs_srq_type. */
+	UVERBS_ATTR_RESTORE_SRQ_TYPE,
+	/* Mandatory u32 inputs. */
+	UVERBS_ATTR_RESTORE_SRQ_MAX_WR,
+	UVERBS_ATTR_RESTORE_SRQ_MAX_SGE,
+	UVERBS_ATTR_RESTORE_SRQ_LIMIT,
+	/* Mandatory u64 input, the source's user_handle. */
+	UVERBS_ATTR_RESTORE_SRQ_USER_HANDLE,
+	/*
+	 * Optional FD reference into UVERBS_OBJECT_ASYNC_EVENT. Absent ->
+	 * the context's default async event file; -EINVAL if there is
+	 * none yet.
+	 */
+	UVERBS_ATTR_RESTORE_SRQ_EVENT_FD,
+	/* Mandatory u32 outputs, the installed max_wr and max_sge. */
+	UVERBS_ATTR_RESTORE_SRQ_RESP_MAX_WR,
+	UVERBS_ATTR_RESTORE_SRQ_RESP_MAX_SGE,
+	/*
+	 * Optional u32 input, default 0. Restarts the counter the destroy
+	 * verb returns.
+	 */
+	UVERBS_ATTR_RESTORE_SRQ_ASYNC_EVENTS_REPORTED,
 };
 
 enum uverbs_attrs_invoke_write_cmd_attr_ids {

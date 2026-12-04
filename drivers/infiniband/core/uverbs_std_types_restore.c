@@ -744,6 +744,158 @@ DECLARE_UVERBS_NAMED_METHOD(
 			   UVERBS_ATTR_TYPE(__u32), UA_OPTIONAL),
 	UVERBS_ATTR_UHW());
 
+static int UVERBS_HANDLER(UVERBS_METHOD_RESTORE_SRQ)(
+	struct uverbs_attr_bundle *attrs)
+{
+	struct ib_srq_init_attr init_attr = {};
+	struct ib_usrq_object *obj;
+	struct ib_ucontext *ctx;
+	struct ib_device *ib_dev;
+	struct ib_uobject *uobj;
+	u32 target_handle, async_reported;
+	struct ib_srq *srq;
+	struct ib_pd *pd;
+	u64 user_handle;
+	int ret;
+
+	ret = restore_check_ucontext(attrs, &ctx);
+	if (ret)
+		return ret;
+	ib_dev = ctx->device;
+	/* uverbs_free_srq() destroys the restored SRQ through destroy_srq. */
+	if (!ib_dev->ops.restore_srq || !ib_dev->ops.destroy_srq)
+		return -EOPNOTSUPP;
+
+	ret = restore_check_event_fd(attrs, UVERBS_ATTR_RESTORE_SRQ_EVENT_FD);
+	if (ret)
+		return ret;
+	ret = restore_get_u32_or_zero(&async_reported, attrs,
+				      UVERBS_ATTR_RESTORE_SRQ_ASYNC_EVENTS_REPORTED);
+	if (ret)
+		return ret;
+
+	ret = uverbs_copy_from(&target_handle, attrs,
+			       UVERBS_ATTR_RESTORE_SRQ_HANDLE);
+	if (!ret)
+		ret = uverbs_get_const(&init_attr.srq_type, attrs,
+				       UVERBS_ATTR_RESTORE_SRQ_TYPE);
+	if (!ret)
+		ret = uverbs_copy_from(&init_attr.attr.max_wr, attrs,
+				       UVERBS_ATTR_RESTORE_SRQ_MAX_WR);
+	if (!ret)
+		ret = uverbs_copy_from(&init_attr.attr.max_sge, attrs,
+				       UVERBS_ATTR_RESTORE_SRQ_MAX_SGE);
+	if (!ret)
+		ret = uverbs_copy_from(&init_attr.attr.srq_limit, attrs,
+				       UVERBS_ATTR_RESTORE_SRQ_LIMIT);
+	if (!ret)
+		ret = uverbs_copy_from(&user_handle, attrs,
+				       UVERBS_ATTR_RESTORE_SRQ_USER_HANDLE);
+	if (ret)
+		return ret;
+
+	/* XRC SRQs need their XRC domain restored, tag-matching ones a CQ. */
+	if (init_attr.srq_type != IB_SRQT_BASIC)
+		return -EOPNOTSUPP;
+	if (init_attr.attr.srq_limit > init_attr.attr.max_wr)
+		return -EINVAL;
+
+	pd = uverbs_attr_get_obj(attrs, UVERBS_ATTR_RESTORE_SRQ_PD_HANDLE);
+	if (IS_ERR(pd))
+		return PTR_ERR(pd);
+	if (pd->device != ib_dev)
+		return -EINVAL;
+
+	uobj = rdma_alloc_begin_uobject_at_handle(attrs, UVERBS_OBJECT_SRQ,
+						  target_handle);
+	if (IS_ERR(uobj))
+		return PTR_ERR(uobj);
+	obj = container_of(uobj, struct ib_usrq_object, uevent.uobject);
+
+	INIT_LIST_HEAD(&obj->uevent.event_list);
+	obj->uevent.event_file =
+		ib_uverbs_get_async_event(attrs,
+					  UVERBS_ATTR_RESTORE_SRQ_EVENT_FD);
+	obj->uevent.events_reported = async_reported;
+	uobj->user_handle = user_handle;
+
+	srq = rdma_zalloc_drv_obj(ib_dev, ib_srq);
+	if (!srq) {
+		ret = -ENOMEM;
+		goto err_event_file;
+	}
+
+	/* As ib_create_srq_user() fills it in for a basic SRQ. */
+	srq->device = ib_dev;
+	srq->pd = pd;
+	srq->event_handler = ib_uverbs_srq_event_handler;
+	srq->srq_type = init_attr.srq_type;
+	srq->uobject = obj;
+	init_attr.event_handler = srq->event_handler;
+
+	rdma_restrack_new(&srq->res, RDMA_RESTRACK_SRQ);
+	rdma_restrack_parent_name(&srq->res, &pd->res);
+
+	ret = ib_dev->ops.restore_srq(srq, target_handle, &init_attr,
+				      &attrs->driver_udata);
+	if (ret)
+		goto err_restrack;
+	atomic_inc(&pd->usecnt);
+	rdma_restrack_add(&srq->res);
+
+	uobj->object = srq;
+	rdma_alloc_commit_uobject(uobj, attrs);
+
+	ret = uverbs_copy_to(attrs, UVERBS_ATTR_RESTORE_SRQ_RESP_MAX_WR,
+			     &init_attr.attr.max_wr,
+			     sizeof(init_attr.attr.max_wr));
+	if (ret)
+		return ret;
+	return uverbs_copy_to(attrs, UVERBS_ATTR_RESTORE_SRQ_RESP_MAX_SGE,
+			      &init_attr.attr.max_sge,
+			      sizeof(init_attr.attr.max_sge));
+
+err_restrack:
+	rdma_restrack_put(&srq->res);
+	kfree(srq);
+err_event_file:
+	if (obj->uevent.event_file)
+		uverbs_uobject_put(&obj->uevent.event_file->uobj);
+	rdma_alloc_abort_uobject(uobj, attrs, false);
+	return ret;
+}
+
+DECLARE_UVERBS_NAMED_METHOD(
+	UVERBS_METHOD_RESTORE_SRQ,
+	UVERBS_ATTR_PTR_IN(UVERBS_ATTR_RESTORE_SRQ_HANDLE,
+			   UVERBS_ATTR_TYPE(__u32), UA_MANDATORY),
+	UVERBS_ATTR_IDR(UVERBS_ATTR_RESTORE_SRQ_PD_HANDLE,
+			UVERBS_OBJECT_PD,
+			UVERBS_ACCESS_READ,
+			UA_MANDATORY),
+	UVERBS_ATTR_CONST_IN(UVERBS_ATTR_RESTORE_SRQ_TYPE,
+			     enum ib_uverbs_srq_type,
+			     UA_MANDATORY),
+	UVERBS_ATTR_PTR_IN(UVERBS_ATTR_RESTORE_SRQ_MAX_WR,
+			   UVERBS_ATTR_TYPE(__u32), UA_MANDATORY),
+	UVERBS_ATTR_PTR_IN(UVERBS_ATTR_RESTORE_SRQ_MAX_SGE,
+			   UVERBS_ATTR_TYPE(__u32), UA_MANDATORY),
+	UVERBS_ATTR_PTR_IN(UVERBS_ATTR_RESTORE_SRQ_LIMIT,
+			   UVERBS_ATTR_TYPE(__u32), UA_MANDATORY),
+	UVERBS_ATTR_PTR_IN(UVERBS_ATTR_RESTORE_SRQ_USER_HANDLE,
+			   UVERBS_ATTR_TYPE(__u64), UA_MANDATORY),
+	UVERBS_ATTR_FD(UVERBS_ATTR_RESTORE_SRQ_EVENT_FD,
+		       UVERBS_OBJECT_ASYNC_EVENT,
+		       UVERBS_ACCESS_READ,
+		       UA_OPTIONAL),
+	UVERBS_ATTR_PTR_OUT(UVERBS_ATTR_RESTORE_SRQ_RESP_MAX_WR,
+			    UVERBS_ATTR_TYPE(__u32), UA_MANDATORY),
+	UVERBS_ATTR_PTR_OUT(UVERBS_ATTR_RESTORE_SRQ_RESP_MAX_SGE,
+			    UVERBS_ATTR_TYPE(__u32), UA_MANDATORY),
+	UVERBS_ATTR_PTR_IN(UVERBS_ATTR_RESTORE_SRQ_ASYNC_EVENTS_REPORTED,
+			   UVERBS_ATTR_TYPE(__u32), UA_OPTIONAL),
+	UVERBS_ATTR_UHW());
+
 /*
  * The object @in names, read-locked, if it is a CQ or QP whose events go to
  * @async_file; NULL for a device or port event.
@@ -902,6 +1054,7 @@ DECLARE_UVERBS_GLOBAL_METHODS(UVERBS_OBJECT_RESTORE,
 			      &UVERBS_METHOD(UVERBS_METHOD_RESTORE_MR),
 			      &UVERBS_METHOD(UVERBS_METHOD_RESTORE_CQ),
 			      &UVERBS_METHOD(UVERBS_METHOD_RESTORE_QP),
+			      &UVERBS_METHOD(UVERBS_METHOD_RESTORE_SRQ),
 			      &UVERBS_METHOD(UVERBS_METHOD_RESTORE_EVENTS));
 
 const struct uapi_definition uverbs_def_obj_restore[] = {

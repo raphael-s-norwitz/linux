@@ -2786,6 +2786,17 @@ struct ib_device_ops {
 			  struct ib_udata *udata);
 	int (*query_srq)(struct ib_srq *srq, struct ib_srq_attr *srq_attr);
 	int (*destroy_srq)(struct ib_srq *srq, struct ib_udata *udata);
+	/*
+	 * CRIU-restore variant of create_srq, called only by
+	 * UVERBS_METHOD_RESTORE_SRQ in restore mode. Core has reserved
+	 * @target_handle and filled in @srq's device, PD, type, uobject and
+	 * event handler. @init_attr->attr holds the source SRQ's max_wr,
+	 * max_sge and srq_limit; the driver makes the SRQ usable from its
+	 * UHW in @udata and sets max_wr and max_sge to what it installed.
+	 */
+	int (*restore_srq)(struct ib_srq *srq, u32 target_handle,
+			   struct ib_srq_init_attr *init_attr,
+			   struct ib_udata *udata);
 	int (*create_qp)(struct ib_qp *qp, struct ib_qp_init_attr *qp_init_attr,
 			 struct ib_udata *udata);
 	int (*modify_qp)(struct ib_qp *qp, struct ib_qp_attr *qp_attr,
