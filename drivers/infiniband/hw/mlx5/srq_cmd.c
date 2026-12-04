@@ -750,8 +750,12 @@ static int srq_event_notifier(struct notifier_block *nb,
 		refcount_inc(&srq->common.refcount);
 	xa_unlock(&table->array);
 
-	if (!srq)
+	if (!srq) {
+		mlx5_ib_warn(container_of(table, struct mlx5_ib_dev, srq_table),
+			     "Async event %lu for bogus SRQ 0x%06x\n", type,
+			     srqn);
 		return NOTIFY_OK;
+	}
 
 	srq->event(srq, eqe->type);
 
