@@ -2149,6 +2149,22 @@ struct ib_ucontext *ib_qp_ucontext(const struct ib_qp *qp)
 }
 EXPORT_SYMBOL(ib_qp_ucontext);
 
+/**
+ * ib_srq_user_handle - Returns the userspace tag the SRQ's create
+ * recorded on its uobject, or 0 for a kernel-mode SRQ.
+ * @srq: the SRQ
+ *
+ * Same opacity rationale as ib_qp_user_handle(): `struct ib_srq.uobject`
+ * is the private `struct ib_usrq_object *`.
+ */
+u64 ib_srq_user_handle(const struct ib_srq *srq)
+{
+	if (!srq->uobject)
+		return 0;
+	return srq->uobject->uevent.uobject.user_handle;
+}
+EXPORT_SYMBOL(ib_srq_user_handle);
+
 int ib_close_qp(struct ib_qp *qp)
 {
 	struct ib_qp *real_qp;

@@ -4306,6 +4306,13 @@ u64 ib_qp_user_handle(const struct ib_qp *qp);
 struct ib_ucontext *ib_qp_ucontext(const struct ib_qp *qp);
 
 /**
+ * ib_srq_user_handle - Returns the userspace tag the SRQ's create
+ * recorded on its uobject, or 0 for a kernel-mode SRQ. Same opacity
+ * rationale as ib_qp_user_handle().
+ */
+u64 ib_srq_user_handle(const struct ib_srq *srq);
+
+/**
  * ib_destroy_qp - Destroys the specified QP.
  * @qp: The QP to destroy.
  * @udata: Valid udata or NULL for kernel objects
