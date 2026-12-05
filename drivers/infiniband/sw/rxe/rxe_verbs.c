@@ -778,6 +778,13 @@ static int rxe_restore_qp(struct ib_qp *ibqp, u32 target_handle,
 		rxe_dbg_dev(rxe, "restore qp req qpn must be non-zero\n");
 		goto err_out;
 	}
+	/* A QP on an SRQ has no receive queue for these to describe. */
+	if (ibqp->srq && (req.rq_vm_pgoff || req.rq_producer ||
+			  req.rq_consumer || req.rq_image_bytes)) {
+		err = -EINVAL;
+		rxe_dbg_dev(rxe, "restore qp on an srq names a receive queue\n");
+		goto err_out;
+	}
 
 	/*
 	 * Build init attrs from the generic method args + the dispatcher's
