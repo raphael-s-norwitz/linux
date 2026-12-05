@@ -2,9 +2,9 @@
 
 ## Summary
 
-CRIU refuses to dump a process that holds an SRQ, and the kernel has
-no way to restore one: `ib_device_ops` has `restore_cq` and
-`restore_qp` but no `restore_srq`, and RESTORE_QP returns -EOPNOTSUPP
+CRIU refuses to dump a process that holds an SRQ, and the kernel had
+no way to restore one: `ib_device_ops` had `restore_cq` and
+`restore_qp` but no `restore_srq`, and RESTORE_QP returned -EOPNOTSUPP
 when given an SRQ handle. This note scopes a first version that
 restores basic SRQs, with RC and UD QPs attached to them, on mlx5 and
 then rxe.
@@ -41,9 +41,9 @@ The ABI below is a proposal for review.
   generic over the kind. CQs and QPs reach it through thin wrappers
   (`mlx5_vfmig_bind_user_cq`, `mlx5_vfmig_bind_user_qp`) called from
   `mlx5_ib_umem_restore_cq` / `_qp` in `mem.c`.
-- **QP on an SRQ.** RESTORE_QP declares an optional
-  `UVERBS_ATTR_RESTORE_QP_SRQ_HANDLE` and sets `qp->srq` from it, but
-  the handler refuses it before allocating the uobject.
+- **QP on an SRQ.** RESTORE_QP declared an optional
+  `UVERBS_ATTR_RESTORE_QP_SRQ_HANDLE` and set `qp->srq` from it, but
+  the handler refused it before allocating the uobject.
 - **Dependencies.** A basic SRQ's firmware context (the RMP) refers to
   its PD only. At create, mlx5 also fills in the device's internal CQ
   `devr->c0` and XRC domain `devr->xrcdn0`, but the RMP command does
@@ -160,13 +160,20 @@ SRQ"), as the CQ path ("Async event for bogus CQ") and the QP path
 
 ### mlx5_ib: QPs on an SRQ
 
-- In core RESTORE_QP, replace the refusal with a lookup of the SRQ
-  handle. Refuse it if it is not a restored basic SRQ of the same
-  context, and take `srq->usecnt` as `ib_create_qp` does.
-- In `mlx5_ib_restore_qp()`, require `rq_wqe_count == 0` when
-  `ibqp->srq` is set, so that `has_rq` is false, and check that the
-  buffer size it computes matches what `create_qp` sizes for a QP with
-  an SRQ (send queue only).
+- Core RESTORE_QP looks up the SRQ handle in the restore context's
+  IDR, so the SRQ must have been restored into the same context, as
+  at create. It refuses an SRQ of another device (-EINVAL) and any
+  type but basic (-EOPNOTSUPP). `ib_qp_usecnt_inc()` takes
+  `srq->usecnt` once the driver accepts the QP, so the SRQ cannot be
+  destroyed under it (-EBUSY).
+- An SRQ's number is unique on the device (per VHCA on mlx5, the
+  `srq_pool` index on rxe), though the SRQ belongs to one context, so
+  the `KIND_SRQ, srqn` placeholder key cannot collide between
+  contexts of one VF.
+- `mlx5_ib_restore_qp()` refuses a QP on an SRQ whose blob has a
+  nonzero `rq_wqe_count` or `rq_wqe_shift`. Create's `set_rq_size()`
+  zeroes both for such a QP and VFMIG_QUERY_QP emits them, so its
+  buffer is the send queue only and `has_rq` stays false.
 - Whether to check that the QP's firmware context names the restored
   SRQ is an open question (see below).
 
@@ -201,6 +208,9 @@ Most of the machinery exists already:
 - An SRQ's number is its pool index, which a restore cannot keep. That
   is harmless for basic SRQs, since the number is only used by XRC.
   `rxe_restore_cq()` makes the same choice for the CQ number.
+
+`rxe_restore_qp()` refuses a blob for a QP on an SRQ that gives it a
+receive queue offset, cursors or image.
 
 The pieces to add:
 
@@ -242,7 +252,8 @@ is no early-event window like mlx5's.
 
 - CHECKPOINT_QUERY_EVENTS gains an SRQ handle, which returns
   `user_handle`, the async file ID, `events_reported` and the queued
-  count, as for CQs and QPs.
+  count, as for CQs and QPs. It is appended after `RESP`, so the
+  existing attribute IDs keep their values.
 - RESTORE_EVENTS accepts `obj_type == UVERBS_OBJECT_SRQ`.
 - CHECKPOINT_PEEK_EVENTS already reports SRQ events generically.
 
@@ -378,6 +389,28 @@ then a CRIU migration.
    A's wrapped ones (producer 2, consumer 5) included, and its in-flight
    WQEs match slot by slot. The restored query returns the source's
    blob and image byte for byte.
+
+   With a QP on the SRQ, `srq_qp_restore_probe` on rxe has an RC QP X
+   on SRQ A (receives 0..7 posted, limit 4) and a sender S in the
+   source context; S's SENDs consume 0..2. With the context frozen, it
+   takes A's, X's and X's CQ's blobs, destroys X to free its QP number
+   and thaws. It restores the CQ, A and X into a restore-mode context,
+   checks the refusals and the SRQ event queries, thaws that context
+   and sends from S.
+
+   Result on rxe (2026-12-05): PASS. RESTORE_QP refuses a CQ handle
+   as the SRQ and receive queue cursors on a QP on an SRQ. The SRQ
+   cannot be destroyed under the restored QP. The restored X takes
+   receives 3 and 4, A's limit event arrives on the restored async
+   file, and 5..7 follow, then a receive written into the restored
+   ring after the restore: the receives complete oldest first, from
+   the restored consumer. A limit event restored with RESTORE_EVENTS
+   reads back, and destroying A returns events_reported 2.
+
+   On mlx5 the same check needs traffic on the destination VF. With
+   the source and destination on different VFs there is no QP number
+   to free first: mapping the destination's UAR over the source's lets
+   libmlx5's own post and poll drive the restored QP and CQ.
 3. **`srq_save_load.sh` (with RESTORE_SRQ).** A holder process keeps
    three SRQs: A, armed with a limit; B, whose limit has fired; and C,
    never armed. B and C read the same in firmware. B is there to check

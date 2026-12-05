@@ -160,7 +160,15 @@ builds the helpers that need libibverbs.
   mapping, the query of each restored SRQ against the source's, and the
   events_reported that destroy returns. Runs as a user; needs an rxe
   device with an ACTIVE port.
-- `probes/srq_restore_vf.sh` -- the same on mlx5, across SAVE and LOAD
+- `probes/srq_qp_restore_probe <rxe ibdev> <sgid_index>` -- restores
+  an RC QP on a restored basic SRQ, with its CQ, into an rxe
+  restore-mode context of the same process, and sends to it from a
+  QP of the source context. It checks RESTORE_QP's SRQ refusals, the
+  SRQ forms of CHECKPOINT_QUERY_EVENTS and RESTORE_EVENTS, that the
+  receives complete in `wr_id` order from the restored consumer, and
+  the limit event on the restored async file. Runs as a user; needs an
+  rxe device with an ACTIVE port.
+- `probes/srq_restore_vf.sh` -- RESTORE_SRQ on mlx5, across SAVE and LOAD
   and without CRIU. `probes/srq_restore_vf_holder` creates two basic
   SRQs on a tracked VF; the script SAVEs it, LOADs another VF and binds
   it; the holder restores the SRQs there and checks each RMP, from

@@ -11,3 +11,4 @@
 /probes/srq_state_probe
 /probes/srq_restore_probe
 /probes/srq_restore_vf_holder
+/probes/srq_qp_restore_probe
