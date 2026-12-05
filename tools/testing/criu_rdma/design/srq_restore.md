@@ -356,6 +356,15 @@ then a CRIU migration.
    returns. Receives cannot complete until a QP on the SRQ restores,
    which is the next milestone.
 
+   Result on ConnectX-7 (VF 0 to VF 1, 2026-12-05): PASS. The source
+   context uses dynamic UARs (one record) and its transport domain is
+   adopted. Both RMPs come back RDY with the source's `lwm` (4 and 0),
+   PD and geometry, and the adopted RMP takes QUERY_RMP, ARM_RQ (`lwm`
+   then reads 2) and DESTROY_RMP. The first run failed every firmware
+   command on the restored SRQs: the restored VF had skipped SET_ISSI
+   and left `dev->issi` at 0, so mlx5_ib sent the ISSI 0 SRQ commands
+   to an RMP. The SAVE stream now carries the source's ISSI.
+
    On rxe, `srq_restore_probe` restores three SRQs into a restore-mode
    context of the same process: A, whose cursors wrap, with limit 4
    armed; B, empty; and C, whose limit has fired. It checks the
@@ -363,6 +372,12 @@ then a CRIU migration.
    source's mapping, the query of each restored SRQ against the
    source's, and the events_reported that destroy returns. It needs no
    VF and no root.
+
+   Result on rxe (`rxe0` on a veth, as a user, 2026-12-05): PASS. Each
+   ring comes back at the source's offset with the source's cursors,
+   A's wrapped ones (producer 2, consumer 5) included, and its in-flight
+   WQEs match slot by slot. The restored query returns the source's
+   blob and image byte for byte.
 3. **`srq_save_load.sh` (with RESTORE_SRQ).** A holder process keeps
    three SRQs: A, armed with a limit; B, whose limit has fired; and C,
    never armed. B and C read the same in firmware. B is there to check
