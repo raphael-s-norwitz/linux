@@ -610,13 +610,19 @@ static int UVERBS_HANDLER(UVERBS_METHOD_RESTORE_QP)(
 		return -EINVAL;
 
 	/*
-	 * SRQ is forward-compat: UVERBS_METHOD_RESTORE_SRQ is not
-	 * implemented at v0 (S6c), so any caller passing one is
-	 * rejected here. Plain RC/UD self-loopback (the v0 plugin
-	 * scope) does not exercise SRQ.
+	 * Only basic SRQs restore (UVERBS_METHOD_RESTORE_SRQ). The IDR
+	 * lookup already confined the handle to this context.
 	 */
-	if (uverbs_attr_is_valid(attrs, UVERBS_ATTR_RESTORE_QP_SRQ_HANDLE))
-		return -EOPNOTSUPP;
+	if (uverbs_attr_is_valid(attrs, UVERBS_ATTR_RESTORE_QP_SRQ_HANDLE)) {
+		srq = uverbs_attr_get_obj(attrs,
+					  UVERBS_ATTR_RESTORE_QP_SRQ_HANDLE);
+		if (IS_ERR(srq))
+			return PTR_ERR(srq);
+		if (srq->device != ib_dev)
+			return -EINVAL;
+		if (srq->srq_type != IB_SRQT_BASIC)
+			return -EOPNOTSUPP;
+	}
 
 	uobj = rdma_alloc_begin_uobject_at_handle(attrs, UVERBS_OBJECT_QP,
 						  target_handle);

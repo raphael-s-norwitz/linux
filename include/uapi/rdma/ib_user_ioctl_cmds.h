@@ -335,8 +335,9 @@ enum uverbs_attrs_restore_qp {
 	UVERBS_ATTR_RESTORE_QP_RECV_CQ_HANDLE,
 	/*
 	 * Optional IDR reference into UVERBS_OBJECT_SRQ for QPs
-	 * created with a shared receive queue. Absent for v0 RC/UD;
-	 * UVERBS_METHOD_RESTORE_SRQ has not landed yet (S6c).
+	 * created with a shared receive queue: a basic SRQ (already
+	 * restored via UVERBS_METHOD_RESTORE_SRQ) on the same device.
+	 * Other SRQ types are rejected with -EOPNOTSUPP.
 	 */
 	UVERBS_ATTR_RESTORE_QP_SRQ_HANDLE,
 	/*
