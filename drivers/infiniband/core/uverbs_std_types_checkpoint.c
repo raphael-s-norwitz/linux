@@ -40,13 +40,15 @@ static int UVERBS_HANDLER(UVERBS_METHOD_CHECKPOINT_QUERY_EVENTS)(
 	struct uverbs_attr_bundle *attrs)
 {
 	struct ib_uverbs_uobj_events resp = {};
-	struct ib_uobject *cq_uobj, *qp_uobj;
+	struct ib_uobject *cq_uobj, *qp_uobj, *srq_uobj;
 
 	cq_uobj = uverbs_attr_get_uobject(
 		attrs, UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_CQ_HANDLE);
 	qp_uobj = uverbs_attr_get_uobject(
 		attrs, UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_QP_HANDLE);
-	if (IS_ERR(cq_uobj) == IS_ERR(qp_uobj))
+	srq_uobj = uverbs_attr_get_uobject(
+		attrs, UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_SRQ_HANDLE);
+	if (!IS_ERR(cq_uobj) + !IS_ERR(qp_uobj) + !IS_ERR(srq_uobj) != 1)
 		return -EINVAL;
 
 	if (!IS_ERR(cq_uobj)) {
@@ -62,11 +64,16 @@ static int UVERBS_HANDLER(UVERBS_METHOD_CHECKPOINT_QUERY_EVENTS)(
 				    &ucq->comp_list, &resp.comp_events_reported,
 				    &resp.comp_events_queued);
 		}
-	} else {
+	} else if (!IS_ERR(qp_uobj)) {
 		struct ib_uqp_object *uqp = container_of(
 			qp_uobj, struct ib_uqp_object, uevent.uobject);
 
 		read_uevent(&uqp->uevent, &resp);
+	} else {
+		struct ib_usrq_object *usrq = container_of(
+			srq_uobj, struct ib_usrq_object, uevent.uobject);
+
+		read_uevent(&usrq->uevent, &resp);
 	}
 
 	return uverbs_copy_to_struct_or_zero(
@@ -87,7 +94,11 @@ DECLARE_UVERBS_NAMED_METHOD(
 	UVERBS_ATTR_PTR_OUT(UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_RESP,
 			    UVERBS_ATTR_STRUCT(struct ib_uverbs_uobj_events,
 					       comp_events_queued),
-			    UA_MANDATORY));
+			    UA_MANDATORY),
+	UVERBS_ATTR_IDR(UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_SRQ_HANDLE,
+			UVERBS_OBJECT_SRQ,
+			UVERBS_ACCESS_READ,
+			UA_OPTIONAL));
 
 static int UVERBS_HANDLER(UVERBS_METHOD_CHECKPOINT_QUERY_DEFAULT_ASYNC)(
 	struct uverbs_attr_bundle *attrs)

@@ -903,8 +903,8 @@ DECLARE_UVERBS_NAMED_METHOD(
 	UVERBS_ATTR_UHW());
 
 /*
- * The object @in names, read-locked, if it is a CQ or QP whose events go to
- * @async_file; NULL for a device or port event.
+ * The object @in names, read-locked, if it is a CQ, QP or SRQ whose events
+ * go to @async_file; NULL for a device or port event.
  */
 static struct ib_uevent_object *
 restore_event_object(struct uverbs_attr_bundle *attrs,
@@ -918,7 +918,9 @@ restore_event_object(struct uverbs_attr_bundle *attrs,
 		return ERR_PTR(-EINVAL);
 	if (!in->obj_type)
 		return in->obj_handle ? ERR_PTR(-EINVAL) : NULL;
-	if (in->obj_type != UVERBS_OBJECT_CQ && in->obj_type != UVERBS_OBJECT_QP)
+	if (in->obj_type != UVERBS_OBJECT_CQ &&
+	    in->obj_type != UVERBS_OBJECT_QP &&
+	    in->obj_type != UVERBS_OBJECT_SRQ)
 		return ERR_PTR(-EINVAL);
 
 	uobj = rdma_lookup_get_uobject(
@@ -940,7 +942,7 @@ restore_event_object(struct uverbs_attr_bundle *attrs,
  *
  * A queued event is on two lists: through ->list on the file's
  * ev_queue.event_list, the FIFO read() takes from the front of, and,
- * for a CQ or QP event, through ->obj_list on the object's
+ * for a CQ, QP or SRQ event, through ->obj_list on the object's
  * uevent.event_list, so that destroying the object frees its unread
  * events (ib_uverbs_release_uevent()). ->counter is the object's
  * events_reported, which read() increments and the destroy verb returns.

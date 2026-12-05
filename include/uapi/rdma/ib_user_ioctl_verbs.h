@@ -301,7 +301,8 @@ struct ib_uverbs_buffer_desc {
 };
 
 /*
- * Event state of one CQ or QP, from UVERBS_METHOD_CHECKPOINT_QUERY_EVENTS.
+ * Event state of one CQ, QP or SRQ, from
+ * UVERBS_METHOD_CHECKPOINT_QUERY_EVENTS.
  * File IDs are the event_file_id of the files' fdinfo; 0 means none.
  * The *_reported counters are what the destroy verbs return; *_queued
  * counts the object's events queued on its files and not yet read.

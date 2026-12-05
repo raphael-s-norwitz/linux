@@ -405,12 +405,13 @@ enum uverbs_attrs_restore_qp {
 	UVERBS_ATTR_RESTORE_QP_ASYNC_EVENTS_REPORTED,
 };
 
-/* Exactly one of CQ_HANDLE and QP_HANDLE must be given. */
+/* Exactly one of CQ_HANDLE, QP_HANDLE and SRQ_HANDLE must be given. */
 enum uverbs_attrs_checkpoint_query_events {
 	UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_CQ_HANDLE,
 	UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_QP_HANDLE,
 	/* struct ib_uverbs_uobj_events */
 	UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_RESP,
+	UVERBS_ATTR_CHECKPOINT_QUERY_EVENTS_SRQ_HANDLE,
 };
 
 enum uverbs_attrs_checkpoint_query_default_async {
@@ -444,8 +445,8 @@ enum uverbs_attrs_restore_events {
 	/* FD reference into UVERBS_OBJECT_ASYNC_EVENT */
 	UVERBS_ATTR_RESTORE_EVENTS_FD,
 	/*
-	 * Array of struct ib_uverbs_queued_event. Each object must be a CQ
-	 * or QP of this context whose async event file is FD's; an event
+	 * Array of struct ib_uverbs_queued_event. Each object must be a CQ,
+	 * QP or SRQ of this context whose async event file is FD's; an event
 	 * with obj_type 0 is a device or port event.
 	 */
 	UVERBS_ATTR_RESTORE_EVENTS_LIST,
