@@ -3413,6 +3413,12 @@ static int mlx5_ib_restore_qp(struct ib_qp *ibqp, u32 target_handle,
 	 */
 	if (req.bfreg_index != MLX5_IB_INVALID_BFREG || req.ece_options)
 		return -EINVAL;
+	/*
+	 * A QP on an SRQ has no receive queue: create's set_rq_size()
+	 * zeroes it, so its buffer is the send queue only.
+	 */
+	if (ibqp->srq && (req.rq_wqe_count || req.rq_wqe_shift))
+		return -EINVAL;
 
 	/*
 	 * WQ-ring layout. _create_user_qp's set_user_buf_size composes
