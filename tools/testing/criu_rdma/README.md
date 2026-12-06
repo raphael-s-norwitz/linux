@@ -168,6 +168,13 @@ builds the helpers that need libibverbs.
   receives complete in `wr_id` order from the restored consumer, and
   the limit event on the restored async file. Runs as a user; needs an
   rxe device with an ACTIVE port.
+- `probes/srq_netlink_probe <rxe ibdev> [qps]` -- puts 3500 QPs (or
+  `qps`) at isolated numbers on one basic SRQ, more than one dump
+  message can list, and 2 on another. It checks that the SRQ dump ends,
+  with the big SRQ listed once without its QP list and with
+  RDMA_NLDEV_ATTR_RES_SRQ_QPS_OMITTED, and the small one listed with its
+  QPs; that a get of the big SRQ returns the same; and that the QP dump
+  names each QP's SRQ in RDMA_NLDEV_ATTR_RES_SRQN. Runs as a user.
 - `probes/srq_restore_vf.sh` -- RESTORE_SRQ on mlx5, across SAVE and LOAD
   and without CRIU. `probes/srq_restore_vf_holder` creates two basic
   SRQs on a tracked VF; the script SAVEs it, LOADs another VF and binds

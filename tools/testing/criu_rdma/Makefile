@@ -15,7 +15,8 @@ VERBS_PROGS := probes/rc_pair probes/umr_release_probe probes/q_counter_room \
 	       probes/cq_arm_holder probes/event_files_probe probes/cq_early_holder \
 	       probes/qp_sq_state_probe probes/srq_state_probe \
 	       probes/srq_restore_probe probes/srq_restore_vf_holder \
-	       probes/srq_qp_restore_probe probes/srq_qp_restore_vf_holder
+	       probes/srq_qp_restore_probe probes/srq_qp_restore_vf_holder \
+	       probes/srq_netlink_probe
 
 all: $(PROGS)
 
@@ -68,6 +69,10 @@ probes/srq_qp_restore_probe: probes/srq_qp_restore_probe.c \
 			     ../../../include/uapi/rdma/ib_user_ioctl_cmds.h \
 			     ../../../include/uapi/rdma/rxe_user_ioctl_cmds.h \
 			     ../../../include/uapi/rdma/rdma_user_rxe.h
+	$(CC) $(CFLAGS) -o $@ $< -libverbs
+
+probes/srq_netlink_probe: probes/srq_netlink_probe.c \
+			  ../../../include/uapi/rdma/rdma_netlink.h
 	$(CC) $(CFLAGS) -o $@ $< -libverbs
 
 probes/srq_qp_restore_vf_holder: probes/srq_qp_restore_vf_holder.c \
