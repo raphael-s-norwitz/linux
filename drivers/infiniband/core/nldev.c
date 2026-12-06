@@ -1768,8 +1768,6 @@ static int res_get_common_dumpit(struct sk_buff *skb,
 
 		xa_unlock(&rt->xa);
 
-		filled = true;
-
 		entry_attr = nla_nest_start_noflag(skb, fe->entry);
 		if (!entry_attr) {
 			ret = -EMSGSIZE;
@@ -1785,11 +1783,14 @@ static int res_get_common_dumpit(struct sk_buff *skb,
 			nla_nest_cancel(skb, entry_attr);
 			if (ret == -EMSGSIZE)
 				goto msg_full;
-			if (ret == -EAGAIN)
+			if (ret == -EAGAIN) {
+				ret = 0;
 				goto again;
+			}
 			goto res_err;
 		}
 		nla_nest_end(skb, entry_attr);
+		filled = true;
 again:		xa_lock(&rt->xa);
 	}
 	xa_unlock(&rt->xa);
@@ -1803,8 +1804,10 @@ msg_full:
 		cb->args[0] = id;
 
 	/*
-	 * No more entries to fill, cancel the message and
-	 * return 0 to mark end of dumpit.
+	 * No entry went in: either the walk ended, and returning 0 ends
+	 * the dump, or the first entry does not fit even in an empty
+	 * message. Ending that with -EMSGSIZE stops a reader that would
+	 * otherwise be sent the same empty message forever.
 	 */
 	if (!filled)
 		goto err;
