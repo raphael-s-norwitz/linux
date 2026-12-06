@@ -658,6 +658,14 @@ enum rdma_nldev_attr {
 	RDMA_NLDEV_ATTR_RES_RECV_CQN,		/* u32 */
 
 	/*
+	 * Set to 1 on an SRQ entry whose nested QP list
+	 * (RDMA_NLDEV_ATTR_RES_QP) was left out because the entry would not
+	 * fit in a message with it. The QPs on the SRQ are still listed in
+	 * the QP dump, each with RDMA_NLDEV_ATTR_RES_SRQN.
+	 */
+	RDMA_NLDEV_ATTR_RES_SRQ_QPS_OMITTED,	/* u8 */
+
+	/*
 	 * Always the end
 	 */
 	RDMA_NLDEV_ATTR_MAX

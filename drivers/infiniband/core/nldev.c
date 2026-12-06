@@ -150,6 +150,7 @@ static const struct nla_policy nldev_policy[RDMA_NLDEV_ATTR_MAX] = {
 	[RDMA_NLDEV_ATTR_RES_SRQ]		= { .type = NLA_NESTED },
 	[RDMA_NLDEV_ATTR_RES_SRQN]		= { .type = NLA_U32 },
 	[RDMA_NLDEV_ATTR_RES_SRQ_ENTRY]		= { .type = NLA_NESTED },
+	[RDMA_NLDEV_ATTR_RES_SRQ_QPS_OMITTED]	= { .type = NLA_U8 },
 	[RDMA_NLDEV_ATTR_MIN_RANGE]		= { .type = NLA_U32 },
 	[RDMA_NLDEV_ATTR_MAX_RANGE]		= { .type = NLA_U32 },
 	[RDMA_NLDEV_ATTR_SM_LID]		= { .type = NLA_U32 },
@@ -959,8 +960,8 @@ err:
 	return -EMSGSIZE;
 }
 
-static int fill_res_srq_entry(struct sk_buff *msg, bool has_cap_net_admin,
-			      struct rdma_restrack_entry *res, uint32_t port)
+static int __fill_res_srq_entry(struct sk_buff *msg,
+				struct rdma_restrack_entry *res, bool qps)
 {
 	struct ib_srq *srq = container_of(res, struct ib_srq, res);
 	struct ib_device *dev = srq->device;
@@ -985,7 +986,8 @@ static int fill_res_srq_entry(struct sk_buff *msg, bool has_cap_net_admin,
 			srq->uobject->uevent.uobject.id))
 		goto err;
 
-	if (fill_res_srq_qps(msg, srq))
+	if (qps ? fill_res_srq_qps(msg, srq) :
+		  nla_put_u8(msg, RDMA_NLDEV_ATTR_RES_SRQ_QPS_OMITTED, 1))
 		goto err;
 
 	if (fill_res_name_pid(msg, res))
@@ -998,6 +1000,21 @@ static int fill_res_srq_entry(struct sk_buff *msg, bool has_cap_net_admin,
 
 err:
 	return -EMSGSIZE;
+}
+
+static int fill_res_srq_entry(struct sk_buff *msg, bool has_cap_net_admin,
+			      struct rdma_restrack_entry *res, uint32_t port)
+{
+	return __fill_res_srq_entry(msg, res, true);
+}
+
+/* For an SRQ whose QP list does not fit in a message of its own. */
+static int fill_res_srq_alone_entry(struct sk_buff *msg,
+				    bool has_cap_net_admin,
+				    struct rdma_restrack_entry *res,
+				    uint32_t port)
+{
+	return __fill_res_srq_entry(msg, res, false);
 }
 
 static int fill_res_srq_raw_entry(struct sk_buff *msg, bool has_cap_net_admin,
@@ -1598,7 +1615,7 @@ static noinline_for_stack int
 res_get_common_doit(struct sk_buff *skb, struct nlmsghdr *nlh,
 		    struct netlink_ext_ack *extack,
 		    enum rdma_restrack_type res_type,
-		    res_fill_func_t fill_func)
+		    res_fill_func_t fill_func, res_fill_func_t fill_alone)
 {
 	const struct nldev_fill_res_entry *fe = &fill_entries[res_type];
 	struct nlattr *tb[RDMA_NLDEV_ATTR_MAX];
@@ -1607,6 +1624,7 @@ res_get_common_doit(struct sk_buff *skb, struct nlmsghdr *nlh,
 	u32 index, id, port = 0;
 	bool has_cap_net_admin;
 	struct sk_buff *msg;
+	void *mark;
 	int ret;
 
 	ret = __nlmsg_parse(nlh, 0, tb, RDMA_NLDEV_ATTR_MAX - 1,
@@ -1658,7 +1676,12 @@ res_get_common_doit(struct sk_buff *skb, struct nlmsghdr *nlh,
 
 	has_cap_net_admin = netlink_capable(skb, CAP_NET_ADMIN);
 
+	mark = skb_tail_pointer(msg);
 	ret = fill_func(msg, has_cap_net_admin, res, port);
+	if (ret == -EMSGSIZE && fill_alone) {
+		nlmsg_trim(msg, mark);
+		ret = fill_alone(msg, has_cap_net_admin, res, port);
+	}
 	if (ret)
 		goto err_free;
 
@@ -1679,7 +1702,8 @@ err:
 static int res_get_common_dumpit(struct sk_buff *skb,
 				 struct netlink_callback *cb,
 				 enum rdma_restrack_type res_type,
-				 res_fill_func_t fill_func)
+				 res_fill_func_t fill_func,
+				 res_fill_func_t fill_alone)
 {
 	const struct nldev_fill_res_entry *fe = &fill_entries[res_type];
 	struct nlattr *tb[RDMA_NLDEV_ATTR_MAX];
@@ -1776,6 +1800,14 @@ static int res_get_common_dumpit(struct sk_buff *skb,
 		}
 
 		ret = fill_func(skb, has_cap_net_admin, res, port);
+		/* Never sent in full: send it short rather than not at all. */
+		if (ret == -EMSGSIZE && !filled && fill_alone) {
+			nla_nest_cancel(skb, entry_attr);
+			entry_attr = nla_nest_start_noflag(skb, fe->entry);
+			ret = entry_attr ?
+			      fill_alone(skb, has_cap_net_admin, res, port) :
+			      -EMSGSIZE;
+		}
 
 		rdma_restrack_put(res);
 
@@ -1826,20 +1858,26 @@ err_index:
 	return ret;
 }
 
-#define RES_GET_FUNCS(name, type)                                              \
+/*
+ * @alone fills an entry that does not fit in a message of its own, in a
+ * shorter form; NULL when the type has none.
+ */
+#define RES_GET_FUNCS_ALONE(name, type, alone)                                 \
 	static int nldev_res_get_##name##_dumpit(struct sk_buff *skb,          \
 						 struct netlink_callback *cb)  \
 	{                                                                      \
 		return res_get_common_dumpit(skb, cb, type,                    \
-					     fill_res_##name##_entry);         \
+					     fill_res_##name##_entry, alone);  \
 	}                                                                      \
 	static int nldev_res_get_##name##_doit(struct sk_buff *skb,            \
 					       struct nlmsghdr *nlh,           \
 					       struct netlink_ext_ack *extack) \
 	{                                                                      \
 		return res_get_common_doit(skb, nlh, extack, type,             \
-					   fill_res_##name##_entry);           \
+					   fill_res_##name##_entry, alone);    \
 	}
+
+#define RES_GET_FUNCS(name, type) RES_GET_FUNCS_ALONE(name, type, NULL)
 
 RES_GET_FUNCS(qp, RDMA_RESTRACK_QP);
 RES_GET_FUNCS(qp_raw, RDMA_RESTRACK_QP);
@@ -1851,7 +1889,7 @@ RES_GET_FUNCS(mr, RDMA_RESTRACK_MR);
 RES_GET_FUNCS(mr_raw, RDMA_RESTRACK_MR);
 RES_GET_FUNCS(counter, RDMA_RESTRACK_COUNTER);
 RES_GET_FUNCS(ctx, RDMA_RESTRACK_CTX);
-RES_GET_FUNCS(srq, RDMA_RESTRACK_SRQ);
+RES_GET_FUNCS_ALONE(srq, RDMA_RESTRACK_SRQ, fill_res_srq_alone_entry);
 RES_GET_FUNCS(srq_raw, RDMA_RESTRACK_SRQ);
 
 static LIST_HEAD(link_ops);
@@ -2611,7 +2649,7 @@ static int nldev_stat_get_doit(struct sk_buff *skb, struct nlmsghdr *nlh,
 		break;
 	case RDMA_NLDEV_ATTR_RES_MR:
 		ret = res_get_common_doit(skb, nlh, extack, RDMA_RESTRACK_MR,
-					  fill_stat_mr_entry);
+					  fill_stat_mr_entry, NULL);
 		break;
 	default:
 		ret = -EINVAL;
@@ -2638,7 +2676,7 @@ static int nldev_stat_get_dumpit(struct sk_buff *skb,
 		break;
 	case RDMA_NLDEV_ATTR_RES_MR:
 		ret = res_get_common_dumpit(skb, cb, RDMA_RESTRACK_MR,
-					    fill_stat_mr_entry);
+					    fill_stat_mr_entry, NULL);
 		break;
 	default:
 		ret = -EINVAL;
