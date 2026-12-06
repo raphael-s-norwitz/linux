@@ -638,6 +638,15 @@ static int fill_res_qp_entry(struct sk_buff *msg, bool has_cap_net_admin,
 			qp->recv_cq->res.id))
 		return -EMSGSIZE;
 
+	/*
+	 * SRQN: restrack id of the SRQ the QP receives on, the id
+	 * fill_res_srq_entry emits, so userspace can join QP entries to
+	 * SRQ entries without reading each SRQ's QP list.
+	 */
+	if (!rdma_is_kernel_res(res) && qp->srq &&
+	    nla_put_u32(msg, RDMA_NLDEV_ATTR_RES_SRQN, qp->srq->res.id))
+		return -EMSGSIZE;
+
 	if (!rdma_is_kernel_res(res) &&
 	    nla_put_u32(msg, RDMA_NLDEV_ATTR_RES_HANDLE,
 			qp->uobject->uevent.uobject.id))
