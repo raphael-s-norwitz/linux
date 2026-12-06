@@ -411,6 +411,21 @@ then a CRIU migration.
    the source and destination on different VFs there is no QP number
    to free first: mapping the destination's UAR over the source's lets
    libmlx5's own post and poll drive the restored QP and CQ.
+   `srq_qp_restore_vf.sh` gives both VFs the same MAC and IP, since the
+   restored QPs keep the source's address vector, and parks the source
+   with SUSPEND_VHCA before SAVE so that it takes none of that traffic.
+   `srq_qp_restore_vf_holder` sets up A, X and S as on rxe, restores
+   the PD, both CQs, A, X and S on the destination, remaps the UARs and
+   sends from S. The source is resumed before its objects are freed.
+
+   Result on ConnectX-7 (VF 0 to VF 1, 2026-12-06): PASS, with the
+   same order as on rxe: 3 and 4, A's limit event on the restored
+   async file, 5..7, then a receive posted with `ibv_post_srq_recv()`
+   after the restore. The restored objects destroy cleanly, and so do
+   the source's after RESUME_VHCA. A first version saved the source
+   with `keep_suspended`, which left it suspended where RESUME_VHCA
+   could not see it, so every source command timed out; SAVE now
+   records such a VF as stopped.
 3. **`srq_save_load.sh` (with RESTORE_SRQ).** A holder process keeps
    three SRQs: A, armed with a limit; B, whose limit has fired; and C,
    never armed. B and C read the same in firmware. B is there to check

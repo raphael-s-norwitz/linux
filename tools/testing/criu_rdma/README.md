@@ -175,6 +175,17 @@ builds the helpers that need libibverbs.
   netlink, against the source's, and that MODIFY_SRQ reaches the
   adopted RMP. Run as root with `PF=`; refuses if the PF already has
   VFs, and removes them at the end.
+- `probes/srq_qp_restore_vf.sh` -- an RC QP restored on a restored
+  basic SRQ on mlx5, across SAVE and LOAD and without CRIU, with traffic.
+  `probes/srq_qp_restore_vf_holder` creates the SRQ, a QP on it and a
+  sender QP on a tracked VF; the script suspends and SAVEs it, LOADs
+  another VF with the same MAC and IP, and binds it. The holder restores
+  the objects there, maps the restored UARs over the source's, and sends
+  through libmlx5's own post and poll. It checks RESTORE_QP's SRQ
+  refusals, that receives complete in `wr_id` order, including one posted
+  after the restore, and the limit event on the restored async file.
+  Run as root with `PF=`; refuses if the PF already has VFs, and removes
+  them at the end unless the holder is stuck in the kernel.
 
 Helpers: `probes/vfmig_fence` raises and lifts the RX fence, optionally
 with `eth`. `probes/rc_pair` drives RC QP pairs between two ib devices
