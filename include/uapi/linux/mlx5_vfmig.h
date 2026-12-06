@@ -390,8 +390,9 @@ struct mlx5_vfmig_rx_fence {
 /*
  * KEEP_SUSPENDED: when SAVE self-suspended the VF (it was not already
  * parked via SUSPEND_VHCA), leave it parked on close instead of resuming
- * it. Ignored when the VF was pre-parked by the caller (that suspend is
- * the caller's to resume).
+ * it, recorded as stopped so that RESUME_VHCA resumes it. Ignored when
+ * the VF was pre-parked by the caller (that suspend is the caller's to
+ * resume).
  */
 #define MLX5_VFMIG_SAVE_FLAG_KEEP_SUSPENDED	(1u << 0)
 #define MLX5_VFMIG_SAVE_FLAG_ALL \
@@ -408,8 +409,9 @@ struct mlx5_vfmig_rx_fence {
  *   resume to the caller's RESUME_VHCA. Otherwise SAVE transiently
  *   suspends the VF itself and, on close, resumes exactly the ladder steps
  *   it issued -- unless @flags carries MLX5_VFMIG_SAVE_FLAG_KEEP_SUSPENDED,
- *   in which case a self-suspended VF is left parked. The persistent
- *   SUSPEND/RESUME_VHCA datapath state is never changed by SAVE.
+ *   in which case a self-suspended VF is left parked and its persistent
+ *   SUSPEND/RESUME_VHCA datapath state becomes STOP on close, so that
+ *   RESUME_VHCA resumes it. Otherwise SAVE never changes that state.
  *
  *   On the ioctl call the driver synchronously queries the VF's vhca_id,
  *   sizes the snapshot via QUERY_VHCA_MIGRATION_STATE, allocates a PD +

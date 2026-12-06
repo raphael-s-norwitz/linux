@@ -2183,8 +2183,17 @@ static void vfmig_save_release_resources(struct mlx5_vfmig_save_ctx *ctx)
 	 */
 	if (!ctx->owns_suspend)
 		return;
-	if (ctx->flags & MLX5_VFMIG_SAVE_FLAG_KEEP_SUSPENDED)
+	/*
+	 * A VF left parked becomes the caller's to resume, so record it as
+	 * STOP: RESUME_VHCA walks from the recorded state and would treat
+	 * a VF still recorded as running as nothing to do.
+	 */
+	if (ctx->flags & MLX5_VFMIG_SAVE_FLAG_KEEP_SUSPENDED) {
+		if (ctx->suspended_responder)
+			pf_mdev->priv.sriov.vfs_ctx[ctx->vf_id].vfmig_dp_state =
+				MLX5_VFMIG_DP_STOP;
 		return;
+	}
 
 	if (ctx->suspended_responder) {
 		vfmig_dp_resume_step(pf_mdev, ctx->vhca_id, MLX5_VFMIG_DP_STOP);
@@ -2337,7 +2346,8 @@ static long vfmig_ioc_save_vhca_state(struct mlx5_vfmig_pf *vfmig,
 	 *   - RUNNING (standalone SAVE): suspend both directions and resume
 	 *     both on close.
 	 * The persistent vfmig_dp_state is owned by SUSPEND/RESUME_VHCA and
-	 * left untouched: SAVE's suspend is transient and undone on close.
+	 * left untouched: SAVE's suspend is transient and undone on close,
+	 * unless KEEP_SUSPENDED hands it to RESUME_VHCA at close.
 	 */
 	switch (sriov->vfs_ctx[arg.vf_id].vfmig_dp_state) {
 	case MLX5_VFMIG_DP_STOP:
