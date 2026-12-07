@@ -115,7 +115,23 @@ int rxe_qp_restore_wire_state(struct rxe_qp *qp,
 int rxe_qp_restore_inflight(struct rxe_qp *qp,
 			    const struct rxe_restore_qp_req *req,
 			    const void *sq_image, const void *rq_image,
-			    const void *res_image);
+			    const void *res_image, const void *resp_image);
+
+/*
+ * RXE_SEND_MASK or RXE_WRITE_MASK when the responder's last @opcode
+ * began a SEND or RDMA WRITE it has not finished, else 0.
+ */
+static inline u32 rxe_resp_mid_message(int opcode)
+{
+	u32 mask;
+
+	if (opcode < 0 || opcode >= RXE_NUM_OPCODE)
+		return 0;
+	mask = rxe_opcode[opcode].mask;
+	if (mask & RXE_END_MASK)
+		return 0;
+	return mask & (RXE_SEND_MASK | RXE_WRITE_MASK);
+}
 int rxe_qp_to_init(struct rxe_qp *qp, struct ib_qp_init_attr *init);
 int rxe_qp_chk_attr(struct rxe_dev *rxe, struct rxe_qp *qp,
 		    struct ib_qp_attr *attr, int mask);

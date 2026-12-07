@@ -122,6 +122,13 @@ enum rxe_ib_query_qp_attrs {
 	 * with no inbound RDMA-read/atomic capacity.
 	 */
 	RXE_IB_ATTR_QUERY_QP_RESP_RES,
+	/*
+	 * The message the responder is part way through (optional), a
+	 * struct rxe_qp_resp_image of rxe_restore_qp_req::resp_image_bytes.
+	 * Absent between messages. The query fails with -EAGAIN for a SEND
+	 * in progress that holds no receive, which the datapath never leaves.
+	 */
+	RXE_IB_ATTR_QUERY_QP_RESP_RESPONDER,
 };
 
 enum rxe_ib_query_cq_attrs {

@@ -215,6 +215,8 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_QP)(
 	struct uverbs_attr_bundle *attrs)
 {
 	struct rxe_restore_qp_req blob = {};
+	struct rxe_qp_resp_image *rimg;
+	u32 mid, wqe_bytes = 0;
 	struct ib_qp *ibqp;
 	u64 user_handle;
 	struct rxe_qp *qp;
@@ -302,6 +304,17 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_QP)(
 		blob.res_image_bytes = qp->attr.max_dest_rd_atomic *
 				       sizeof(struct resp_res);
 
+	mid = rxe_resp_mid_message(qp->resp.opcode);
+	if (mid & RXE_SEND_MASK) {
+		/* A SEND in progress holds its receive; never dump one without. */
+		if (!qp->resp.wqe)
+			return -EAGAIN;
+		wqe_bytes = sizeof(struct rxe_recv_wqe) +
+			    qp->resp.wqe->dma.num_sge * sizeof(struct rxe_sge);
+	}
+	if (mid)
+		blob.resp_image_bytes = sizeof(*rimg) + wqe_bytes;
+
 	err = uverbs_copy_to(attrs, RXE_IB_ATTR_QUERY_QP_RESP_BLOB,
 			     &blob, sizeof(blob));
 	if (err)
@@ -339,8 +352,27 @@ static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_QP)(
 			return err;
 	}
 
-	return rxe_query_emit_image(attrs, RXE_IB_ATTR_QUERY_QP_RESP_RES,
-				    qp->resp.resources, blob.res_image_bytes);
+	err = rxe_query_emit_image(attrs, RXE_IB_ATTR_QUERY_QP_RESP_RES,
+				   qp->resp.resources, blob.res_image_bytes);
+	if (err || !mid)
+		return err;
+
+	rimg = kzalloc(blob.resp_image_bytes, GFP_KERNEL);
+	if (!rimg)
+		return -ENOMEM;
+	rimg->va = qp->resp.va;
+	rimg->offset = qp->resp.offset;
+	rimg->resid = qp->resp.resid;
+	rimg->length = qp->resp.length;
+	rimg->rkey = qp->resp.rkey;
+	rimg->drop_msg = qp->resp.drop_msg;
+	rimg->wqe_bytes = wqe_bytes;
+	if (wqe_bytes)
+		memcpy(rimg + 1, qp->resp.wqe, wqe_bytes);
+	err = rxe_query_emit_image(attrs, RXE_IB_ATTR_QUERY_QP_RESP_RESPONDER,
+				   rimg, blob.resp_image_bytes);
+	kfree(rimg);
+	return err;
 }
 
 static int UVERBS_HANDLER(RXE_IB_METHOD_QUERY_CQ)(
@@ -490,6 +522,9 @@ DECLARE_UVERBS_NAMED_METHOD(
 			    UVERBS_ATTR_MIN_SIZE(0),
 			    UA_OPTIONAL),
 	UVERBS_ATTR_PTR_OUT(RXE_IB_ATTR_QUERY_QP_RESP_RES,
+			    UVERBS_ATTR_MIN_SIZE(0),
+			    UA_OPTIONAL),
+	UVERBS_ATTR_PTR_OUT(RXE_IB_ATTR_QUERY_QP_RESP_RESPONDER,
 			    UVERBS_ATTR_MIN_SIZE(0),
 			    UA_OPTIONAL));
 

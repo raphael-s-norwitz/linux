@@ -676,13 +676,14 @@ static int rxe_restore_qp_inflight(struct rxe_qp *qp,
 				   struct ib_udata *udata)
 {
 	const void *sq_image = NULL, *rq_image = NULL, *res_image = NULL;
+	const void *resp_image = NULL;
 	const size_t hdr = sizeof(*req);
 	size_t tail, off;
 	void *buf;
 	int err;
 
 	tail = (size_t)req->sq_image_bytes + req->rq_image_bytes +
-	       req->res_image_bytes;
+	       req->res_image_bytes + req->resp_image_bytes;
 	/* Caller only invokes this for a tail; a header-sized inlen is drained. */
 	if (tail == 0 || udata->inlen != hdr + tail)
 		return -EINVAL;
@@ -704,10 +705,15 @@ static int rxe_restore_qp_inflight(struct rxe_qp *qp,
 		rq_image = buf + off;
 		off += req->rq_image_bytes;
 	}
-	if (req->res_image_bytes)
+	if (req->res_image_bytes) {
 		res_image = buf + off;
+		off += req->res_image_bytes;
+	}
+	if (req->resp_image_bytes)
+		resp_image = buf + off;
 
-	err = rxe_qp_restore_inflight(qp, req, sq_image, rq_image, res_image);
+	err = rxe_qp_restore_inflight(qp, req, sq_image, rq_image, res_image,
+				      resp_image);
 out:
 	kvfree(buf);
 	return err;
@@ -783,6 +789,17 @@ static int rxe_restore_qp(struct ib_qp *ibqp, u32 target_handle,
 			  req.rq_consumer || req.rq_image_bytes)) {
 		err = -EINVAL;
 		rxe_dbg_dev(rxe, "restore qp on an srq names a receive queue\n");
+		goto err_out;
+	}
+	/*
+	 * The packets that continue a message expect the receive and
+	 * cursors its start set up, so only the image may supply them.
+	 */
+	if (!rxe_resp_mid_message(req.resp_opcode) != !req.resp_image_bytes) {
+		err = -EINVAL;
+		rxe_dbg_dev(rxe,
+			    "restore qp responder opcode %d with %u image bytes\n",
+			    req.resp_opcode, req.resp_image_bytes);
 		goto err_out;
 	}
 

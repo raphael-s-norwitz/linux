@@ -425,7 +425,33 @@ struct rxe_restore_qp_req {
 	__u32		sq_image_bytes;		/* SQ slot region byte count */
 	__u32		rq_image_bytes;		/* RQ slot region byte count */
 	__u32		res_image_bytes;	/* responder-resources byte count */
-	__aligned_u64	reserved2;
+	__u32		resp_image_bytes;	/* struct rxe_qp_resp_image */
+	__u32		reserved2;
+};
+
+/*
+ * The message the responder is part way through, set exactly when
+ * @resp_opcode is the FIRST or MIDDLE packet of a SEND or RDMA WRITE.
+ * It follows the responder resources in the RESTORE_QP UHW_IN tail and
+ * is RXE_IB_ATTR_QUERY_QP_RESP_RESPONDER of the query.
+ *
+ *   @va / @offset / @resid / @length / @rkey  the RDMA WRITE's target
+ *       cursors (qp->resp.*), looked up again with each packet.
+ *   @drop_msg  the responder is dropping the rest of a UC message.
+ *   @wqe_bytes  for a SEND, the receive it has taken: a struct
+ *       rxe_recv_wqe whose dma fields hold the progress, followed by
+ *       its dma.num_sge struct rxe_sge; 0 for an RDMA WRITE. A QP with
+ *       its own receive queue also still holds this receive in its ring.
+ */
+struct rxe_qp_resp_image {
+	__aligned_u64	va;
+	__aligned_u64	offset;
+	__u32		resid;
+	__u32		length;
+	__u32		rkey;
+	__u32		drop_msg;
+	__u32		wqe_bytes;
+	__u32		reserved;
 };
 
 struct rxe_create_srq_resp {

@@ -607,10 +607,77 @@ int rxe_qp_restore_wire_state(struct rxe_qp *qp,
  * mismatch) so the resumed client's cached indices still point at the
  * right WQEs. A drained QP has no image tail and never reaches here.
  */
+/*
+ * Reinstate the message the responder was part way through: an RDMA
+ * WRITE's cursors, and for a SEND the receive it had taken, with its
+ * progress. The image comes from userspace, so check everything the
+ * datapath indexes with before the next packet of the message uses it.
+ */
+static int rxe_qp_restore_responder(struct rxe_qp *qp,
+				    const struct rxe_restore_qp_req *req,
+				    const struct rxe_qp_resp_image *img)
+{
+	u32 mid = rxe_resp_mid_message(req->resp_opcode);
+	const struct rxe_recv_wqe *wqe = (const void *)(img + 1);
+	const struct rxe_dma_info *dma = &wqe->dma;
+	u64 total = 0, done = 0;
+	unsigned int i, max_sge;
+
+	if (!mid || req->resp_image_bytes < sizeof(*img) ||
+	    req->resp_image_bytes != sizeof(*img) + img->wqe_bytes ||
+	    img->reserved || !(mid & RXE_SEND_MASK) != !img->wqe_bytes)
+		return -EINVAL;
+
+	qp->resp.va = img->va;
+	qp->resp.offset = img->offset;
+	qp->resp.resid = img->resid;
+	qp->resp.length = img->length;
+	qp->resp.rkey = img->rkey;
+	qp->resp.drop_msg = !!img->drop_msg;
+	if (!img->wqe_bytes)
+		return 0;
+
+	if (qp->srq)
+		max_sge = qp->srq->rq.max_sge;
+	else if (qp->rq.queue)
+		max_sge = qp->rq.max_sge;
+	else
+		return -EINVAL;
+	if (img->wqe_bytes < sizeof(*wqe) || dma->num_sge > max_sge ||
+	    dma->num_sge > RXE_MAX_SGE ||
+	    img->wqe_bytes != sizeof(*wqe) + dma->num_sge * sizeof(dma->sge[0]))
+		return -EINVAL;
+
+	for (i = 0; i < dma->num_sge; i++)
+		total += dma->sge[i].length;
+	if (dma->length != total || dma->resid > dma->length ||
+	    dma->cur_sge > dma->num_sge)
+		return -EINVAL;
+	for (i = 0; i < dma->cur_sge; i++)
+		done += dma->sge[i].length;
+	if (dma->cur_sge < dma->num_sge) {
+		if (dma->sge_offset > dma->sge[dma->cur_sge].length)
+			return -EINVAL;
+		done += dma->sge_offset;
+	} else if (dma->sge_offset) {
+		return -EINVAL;
+	}
+	if (done != dma->length - dma->resid)
+		return -EINVAL;
+
+	/* Completing the receive advances a QP's own receive queue past it. */
+	if (!qp->srq && queue_empty(qp->rq.queue, qp->rq.queue->type))
+		return -EINVAL;
+
+	memcpy(&qp->resp.srq_wqe, wqe, img->wqe_bytes);
+	qp->resp.wqe = &qp->resp.srq_wqe.wqe;
+	return 0;
+}
+
 int rxe_qp_restore_inflight(struct rxe_qp *qp,
 			    const struct rxe_restore_qp_req *req,
 			    const void *sq_image, const void *rq_image,
-			    const void *res_image)
+			    const void *res_image, const void *resp_image)
 {
 	int err;
 
@@ -656,6 +723,9 @@ int rxe_qp_restore_inflight(struct rxe_qp *qp,
 		qp->resp.res_head = req->res_head;
 		qp->resp.res_tail = req->res_tail;
 	}
+
+	if (resp_image)
+		return rxe_qp_restore_responder(qp, req, resp_image);
 
 	return 0;
 }
