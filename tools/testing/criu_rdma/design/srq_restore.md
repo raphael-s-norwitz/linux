@@ -25,7 +25,7 @@ firmware and in user memory, and LOAD carries it, so the restore only
 adopts the firmware object. On rxe it is a kernel ring and a kernel
 `limit`, so the restore rebuilds them from a dump-side image, like
 rxe's CQ and QP rings. mlx5 goes first. rxe shares the core ABI and
-follows, and needs one fix for receives in progress.
+follows, and needed one fix for receives in progress.
 
 The ABI below is a proposal for review.
 
@@ -236,13 +236,13 @@ The pieces to add:
   packet completes it. A dump between the two loses that receive: it
   is in neither the SRQ image nor a QP image. (A QP with its own
   receive queue keeps the WQE in its ring until completion, so the RQ
-  image still holds it.) QUERY_QP should emit `resp.srq_wqe`, including
-  its DMA progress (`resid`, `cur_sge`, `sge_offset`), whenever
-  `qp->srq && qp->resp.wqe`, and RESTORE_QP should reinstate it. The
-  alternative is for QUERY_QP to refuse such a QP, which leaves the
-  dump retrying until no message is half-received. The first is
-  preferred, because a frozen sender can keep a message half-received
-  indefinitely.
+  image still holds it.) QUERY_QP therefore emits the receive,
+  including its DMA progress (`resid`, `cur_sge`, `sge_offset`), in
+  `RXE_IB_ATTR_QUERY_QP_RESP_RESPONDER` whenever a SEND is in
+  progress, and RESTORE_QP reinstates it; see question 6. The
+  alternative, QUERY_QP refusing such a QP, would leave the dump
+  retrying until no message is half-received, and a frozen sender can
+  keep one half-received indefinitely.
 
 The limit event on rxe is raised synchronously in `get_srq_wqe()`,
 which clears `srq->limit` first. A frozen QP raises nothing, so there
@@ -305,14 +305,23 @@ early CQ completion events, and is out of scope for v0.
 5. **Can a new SRQ be created after restore?** `mlx5_ib_create_srq()`
    first runs `mlx5_ib_dev_res_cq_init()`, and nobody has tried that on
    a restored VF.
-6. **Is rxe's mid-message state complete?** Reinstating
-   `resp.srq_wqe` also relies on the responder state that QUERY_QP
-   already carries (`resp_psn`, `resp_opcode`) to continue the message.
-   QUERY_QP does not carry the responder's progress within the target
-   buffer (`resp.va`, `resp.offset`, `resp.length`, the MR). The same
-   gap exists today for a QP with its own receive queue. Whether those
-   are carried, or the restored responder NAKs and the sender
-   retransmits the message, has to be settled for both cases.
+6. **Is rxe's mid-message state complete?** Settled: it is carried,
+   for QPs on an SRQ and with their own receive queue alike. Before,
+   RESTORE_QP took `resp_opcode` without the receive or the cursors,
+   and the next packet of the message dereferenced a NULL receive in
+   `copy_data()`, so any RC QP dumped mid-message, or a forged blob,
+   could oops the kernel. QUERY_QP now returns a
+   `struct rxe_qp_resp_image` while a SEND or WRITE is in progress:
+   the write cursors (`va`, `offset`, `resid`, `length`, `rkey`),
+   `drop_msg`, and for a SEND the receive with its progress. It
+   returns -EAGAIN for a SEND in progress that holds no receive.
+   RESTORE_QP takes the image at the end of the UHW tail, refuses a
+   mid-message `resp_opcode` without one and an image without one,
+   and checks the receive's progress against its SGEs and the QP's
+   `max_sge`. The MR is not carried: the responder looks it up by key
+   on each packet, so it only has to be restored first.
+   `probes/rxe_mid_message_probe` checks the refusals, and that a
+   SEND restored halfway completes with only its second half written.
 
 ## Validation plan
 

@@ -175,6 +175,13 @@ builds the helpers that need libibverbs.
   RDMA_NLDEV_ATTR_RES_SRQ_QPS_OMITTED, and the small one listed with its
   QPs; that a get of the big SRQ returns the same; and that the QP dump
   names each QP's SRQ in RDMA_NLDEV_ATTR_RES_SRQN. Runs as a user.
+- `probes/rxe_mid_message_probe <rxe ibdev> <sgid_index>` -- restores
+  an RC QP halfway through receiving a SEND, without CRIU. It checks
+  that RESTORE_QP refuses a SEND in progress without its receive (the
+  state that oopsed rxe) and receives whose progress does not fit
+  them, then that a SEND restored with 1024 of its 2048 bytes received
+  completes with 2048 bytes while writing only the second half. Runs
+  as a user; needs an rxe device with an ACTIVE port.
 - `probes/srq_restore_vf.sh` -- RESTORE_SRQ on mlx5, across SAVE and LOAD
   and without CRIU. `probes/srq_restore_vf_holder` creates two basic
   SRQs on a tracked VF; the script SAVEs it, LOADs another VF and binds
