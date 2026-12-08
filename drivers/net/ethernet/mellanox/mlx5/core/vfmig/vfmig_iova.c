@@ -344,6 +344,15 @@ vfmig_iova_next_locked(struct vfmig_iova_domain *dom,
 	     (p) = vfmig_iova_next_locked(dom, p))
 
 /*
+ * dom->lock held. As vfmig_iova_for_each_from_locked(), but stops at the
+ * first entry starting at or above @end.
+ */
+#define vfmig_iova_for_each_in_locked(dom, p, start, end)		\
+	for ((p) = vfmig_iova_first_from_locked(dom, start);		\
+	     (p) && (p)->iova < (end);					\
+	     (p) = vfmig_iova_next_locked(dom, p))
+
+/*
  * dom->lock held. Allocate a backing page or higher-order compound,
  * link it at @iova for @len bytes into the arena, and append the
  * registry entry. Does NOT advance the cursor; callers do that
@@ -1033,7 +1042,7 @@ int vfmig_iova_alloc_slot(struct vfmig_iova_domain *dom,
 
 	if (!dom || !iova_out || !vaddr_out || size == 0)
 		return -EINVAL;
-	if (slot <= VFMIG_SLOT_INVALID || slot >= VFMIG_SLOT_NR)
+	if (slot <= VFMIG_SLOT_INVALID || slot >= VFMIG_SLOT_USER_PAGE)
 		return -EINVAL;
 
 	aligned = ALIGN(size, VFMIG_IOVA_GRANULE);
@@ -1201,7 +1210,8 @@ int vfmig_iova_find_key(struct vfmig_iova_domain *dom,
 		return -EINVAL;
 
 	mutex_lock(&dom->lock);
-	vfmig_iova_for_each_from_locked(dom, p, 0) {
+	vfmig_iova_for_each_in_locked(dom, p, vfmig_iova_slot_base(dom, slot),
+				      vfmig_iova_slot_end(dom, slot)) {
 		if (p->slot != slot || p->external || p->claimed ||
 		    (p->instance_key & mask) != match)
 			continue;
@@ -1975,7 +1985,8 @@ int vfmig_iova_for_each(struct vfmig_iova_domain *dom,
 		return -EINVAL;
 
 	mutex_lock(&dom->lock);
-	vfmig_iova_for_each_from_locked(dom, p, 0) {
+	vfmig_iova_for_each_in_locked(dom, p, 0,
+				      vfmig_iova_user_page_start(dom)) {
 		/*
 		 * External (USER_PAGE, caller-owned) entries have no
 		 * kernel-virtual @vaddr for the callback to read; SAVE's
@@ -2005,7 +2016,8 @@ int vfmig_iova_for_each_external(struct vfmig_iova_domain *dom,
 		return -EINVAL;
 
 	mutex_lock(&dom->lock);
-	vfmig_iova_for_each_from_locked(dom, p, 0) {
+	vfmig_iova_for_each_from_locked(dom, p,
+					vfmig_iova_user_page_start(dom)) {
 		if (!p->external)
 			continue;
 		ret = cb(VFMIG_HUOBJ_KIND(p->instance_key),

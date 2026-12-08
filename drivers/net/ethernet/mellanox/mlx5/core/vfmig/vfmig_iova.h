@@ -306,7 +306,8 @@ unsigned int vfmig_iova_nr_pages(struct vfmig_iova_domain *dom);
  * @vaddr_out:	  the kernel-virtual base of the backing memory.
  *
  * Returns 0 on success, -ENOSPC if @slot's window is exhausted,
- * -EINVAL on a bad slot / argument, or a negative errno from the page
+ * -EINVAL on a bad slot / argument (VFMIG_SLOT_USER_PAGE holds only
+ * external entries and is refused), or a negative errno from the page
  * allocator / iommu core.
  */
 int  vfmig_iova_alloc_slot(struct vfmig_iova_domain *dom,
